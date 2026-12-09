@@ -1,0 +1,71 @@
+export class GatewayError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function invalid(message: string): never {
+  throw new GatewayError(400, "invalid_request", message);
+}
+
+export function badUpstream(): never {
+  throw new GatewayError(502, "upstream_failure", "The provider returned an invalid or incomplete response.");
+}
+
+export function record(value: unknown): Record<string, unknown> {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return {};
+}
+
+type Role = "system" | "user" | "assistant";
+export type Message = { role: Role; content: string };
+
+export function parseRequest(input: unknown) {
+  const { model, messages, stream = false } = record(input);
+  if (typeof model !== "string") invalid("Expected a provider-prefixed model.");
+  const slash = model.indexOf("/");
+  const provider = model.slice(0, slash);
+  const id = model.slice(slash + 1);
+  if (slash <= 0 || !id.trim()) invalid("Expected provider/model-id.");
+  if (provider !== "openai" && provider !== "gemini" && provider !== "ollama") {
+    throw new GatewayError(400, "unknown_provider", "Choose openai, gemini, or ollama.");
+  }
+  if (typeof stream !== "boolean") invalid("stream must be a boolean.");
+  if (!Array.isArray(messages) || !messages.length) invalid("Expected a non-empty messages array.");
+  const turns = messages.map((message): Message => {
+    const { role, content } = record(message);
+    if (role !== "system" && role !== "user" && role !== "assistant") invalid("Invalid message role.");
+    if (typeof content !== "string") invalid("Message content must be text.");
+    return { role, content };
+  });
+  return { provider: provider as "openai" | "gemini" | "ollama", id, messages: turns, stream };
+}
+export type ChatRequest = ReturnType<typeof parseRequest>;
+
+// Network reads may split a UTF-8 character, an SSE line, or an entire event.
+export async function* events(response: Response) {
+  if (!response.body) badUpstream();
+  let buffer = "";
+  let data: string[] = [];
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    let end: number;
+    while ((end = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, end).replace(/\r$/, "");
+      buffer = buffer.slice(end + 1);
+      if (!line) {
+        if (data.length) yield data.join("\n");
+        data = [];
+      } else if (line === "data" || line.startsWith("data:")) {
+        data.push(line.slice(5).replace(/^ /, ""));
+      }
+    }
+  }
+  if (buffer || data.length) badUpstream();
+}
