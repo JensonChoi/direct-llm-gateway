@@ -661,7 +661,7 @@ test("a smaller Ollama cap splits a Unicode exchange and failed or canceled batc
       entered.resolve();
       return;
     }
-    const content = mode === "oversized" ? "x".repeat(65) : mode === "empty" ? " " : "saved";
+    const content = mode === "oversized" ? "x".repeat(385) : mode === "empty" ? " " : "saved";
     res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: mode === "truncated" ? "length" : "stop" }] }));
   }, { contextLimits: { "ollama/small": 512 } }, [{ model: "small", context_length: 1024 }]);
   await (await submit(url, "chat", "first", "start")).text();
@@ -693,6 +693,28 @@ test("a smaller Ollama cap splits a Unicode exchange and failed or canceled batc
     { role: "user", content: "Previous summary:\nsaved" }, { role: "user", content: "User:\nswitch" },
   ]);
   assert.deepEqual(generations[2], [{ role: "user", content: historyLabel + "saved" }, { role: "user", content: "retry" }]);
+});
+
+test("a normally finished summary may exceed the byte target when the assembled request fits", async t => {
+  const summary = "Keep the blue door closed. ".repeat(8);
+  const generations: Message[][] = [];
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    if (!body.stream) {
+      assert.equal(body.max_tokens, 128);
+      assert.ok(Buffer.byteLength(summary) > body.max_tokens);
+      return res.end(JSON.stringify({ choices: [{ message: { content: summary }, finish_reason: "stop" }] }));
+    }
+    generations.push(body.messages);
+    res.end(event({ choices: [{ delta: { content: "a".repeat(500) } }] }) + "data: [DONE]\n\n");
+  }, { contextDefault: 1024 });
+  await (await submit(url, "chat", "first", "u".repeat(270))).text();
+  assert.match(await (await submit(url, "chat", "next", "continue")).text(), /\[DONE\]/);
+  assert.deepEqual(generations[1], [
+    { role: "user", content: historyLabel + summary }, { role: "user", content: "continue" },
+  ]);
 });
 
 test("Chromium shows compaction progress and the exact context of a superseded reply", { timeout: 15000 }, async t => {
