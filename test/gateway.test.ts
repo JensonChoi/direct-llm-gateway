@@ -442,15 +442,19 @@ test("fresh Chromium profiles resume isolated chats after the gateway changes po
   await fresh.click("#connection-tab");
   assert.equal(await fresh.inputValue("#model"), "local/first");
   await fresh.fill("#model", "local/second");
+  await fresh.getByLabel("Temperature", { exact: true }).fill("0.2");
   await fresh.click("#chat-tab");
   assert.equal(await fresh.inputValue("#message"), "Continue");
   await fresh.reload();
   await fresh.getByText("Answer to Older").waitFor();
   assert.equal(await fresh.locator("#selection").textContent(), "Ollama · local/second");
+  await fresh.getByRole("tab", { name: "Model settings" }).click();
+  assert.equal(await fresh.inputValue("#temperature"), "0.2");
+  await fresh.click("#chat-tab");
   await fresh.fill("#message", "Continue");
   await fresh.click("#send");
   await done(fresh);
-  assert.deepEqual(requests.at(-1), { model: "local/second", stream: true, messages: [
+  assert.deepEqual(requests.at(-1), { model: "local/second", temperature: 0.2, stream: true, messages: [
     { role: "user", content: "Older" }, { role: "assistant", content: "Answer to Older" },
     { role: "user", content: "Continue" },
   ] });
@@ -503,4 +507,49 @@ test("resubmitting after a lost acknowledgement reopens the saved exchange", asy
   await page.getByText("received", { exact: true }).waitFor();
   assert.equal(await page.locator("article").count(), 2);
   assert.equal(calls, 1);
+});
+
+test("deleting a saved chat requires confirmation and preserves other chats", async t => {
+  const { url } = await fixture(t, (_req, res) => res.end("data: [DONE]\n\n"));
+  for (const id of ["keep", "remove"]) await (await submit(url, id, id, id)).text();
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  await page.locator("#chats").getByRole("button", { name: "remove" }).click();
+  const button = page.getByRole("button", { name: "Delete chat" });
+  page.once("dialog", dialog => dialog.dismiss());
+  await button.click();
+  await page.locator("article.user").getByText("remove").waitFor();
+  page.once("dialog", dialog => dialog.accept());
+  await button.click();
+  await page.locator("#chats button", { hasText: "remove" }).waitFor({ state: "detached" });
+  await page.reload();
+  await page.locator("#chats button", { hasText: "keep" }).waitFor();
+  assert.deepEqual(await page.locator("#chats button").allTextContents(), ["keep"]);
+  assert.equal(await page.locator("#empty").isVisible(), true);
+  assert.equal((await fetch(new URL("/api/conversations/remove", url))).status, 404);
+  assert.equal((await submit(url, "remove", "late", "late send")).status, 404);
+});
+
+test("the sandbox maps temperature to each provider and rejects invalid values", async t => {
+  const bodies: unknown[] = [];
+  const { post } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString()));
+    res.end(JSON.stringify(req.url?.includes("/gemini") ? candidate("ok", "STOP") : answer));
+  });
+  for (const provider of ["ollama", "openai", "gemini"]) {
+    const result = await post({ model: provider + "/m", messages, temperature: 0 });
+    assert.equal(result.status, 200);
+  }
+  assert.deepEqual(bodies, [
+    { model: "m", messages, stream: false, temperature: 0 },
+    { model: "m", messages, stream: false, temperature: 0 },
+    { contents: [{ role: "user", parts: [{ text: messages[0].content }] }], generationConfig: { temperature: 0 } },
+  ]);
+  for (const invalid of [{ temperature: 2.1 }, { temperature: -1 }, { temperature: "1" }]) {
+    assert.equal((await post({ model: "ollama/m", messages, ...invalid })).status, 400);
+  }
 });

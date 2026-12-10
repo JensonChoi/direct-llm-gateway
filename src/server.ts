@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
-import { GatewayError, historyExchange, historyId, invalid, parseModel, parseRequest, record } from "./protocol.ts";
+import { GatewayError, historyExchange, historyId, invalid, parseModel, parseSampling, parseRequest, record } from "./protocol.ts";
 import { callProvider, completion, streamChoices } from "./providers.ts";
 import type { Config } from "./providers.ts";
 import { History } from "./history.ts";
@@ -78,6 +78,11 @@ export function createGateway(config: Config, log = console.info) {
         if (req.method === "GET" && !route[2]) {
           return json(res, 200, id ? history.read(id) : history.list());
         }
+        if (id && !route[2] && req.method === "DELETE") {
+          history.delete(id);
+          res.writeHead(204);
+          return res.end();
+        }
         if (!id || (route[2] ? req.method !== "POST" : req.method !== "PATCH")) {
           throw new GatewayError(405, "method_not_allowed", "Unsupported history operation.");
         }
@@ -86,7 +91,7 @@ export function createGateway(config: Config, log = console.info) {
         if (!route[2]) {
           const { model } = record(input);
           const route = parseModel(model);
-          history.configure(id, route.provider + "/" + route.id);
+          history.configure(id, route.provider + "/" + route.id, parseSampling(input));
           return json(res, 200, { saved: true });
         }
         const submission = historyExchange(input);

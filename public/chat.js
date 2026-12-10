@@ -6,6 +6,16 @@ const transcript = byId("transcript");
 const form = document.querySelector("form");
 const empty = byId("empty");
 const models = { Ollama: model.value, OpenAI: "gpt-5.4-mini", Gemini: "gemini-3.5-flash-lite" };
+const temperature = byId("temperature");
+temperature.oninput = controls;
+temperature.onchange = () => {
+  if (temperature.reportValidity()) saveConnection();
+};
+
+function temperatureValue() {
+  return temperature.value === "" ? undefined : temperature.valueAsNumber;
+}
+
 const endpoint = "/api/conversations";
 const selectionKey = "direct.selectedChat";
 let active = null;
@@ -91,6 +101,7 @@ function remember(id) {
 }
 
 function renderChat(chat) {
+  temperature.value = chat.sampling?.temperature ?? "";
   const slash = chat.model.indexOf("/");
   provider.value = names[chat.model.slice(0, slash)];
   models[provider.value] = model.value = chat.model.slice(slash + 1);
@@ -110,6 +121,7 @@ async function openChat(id) {
   loading = true;
   showError(null);
   remember(id);
+  if (!id) temperature.value = "";
   byId("toggle").setAttribute("aria-expanded", "false");
   tab(false);
   transcript.replaceChildren(empty);
@@ -146,9 +158,9 @@ async function openChat(id) {
 }
 
 function saveConnection() {
-  if (!selected || loading || !model.value.trim()) return;
+  if (!selected || loading || !model.value.trim() || !temperature.validity.valid) return;
   const url = endpoint + "/" + selected;
-  const options = jsonRequest("PATCH", { model: modelId() });
+  const options = jsonRequest("PATCH", { model: modelId(), temperature: temperatureValue() });
   const version = navigation;
   saving = saving.then(() => api(url, options)).catch(error => {
     if (version === navigation) showError(error);
@@ -156,7 +168,10 @@ function saveConnection() {
 }
 
 function controls() {
-  byId("send").disabled = loading || Boolean(active) || !message.value.trim() || !model.value.trim();
+  byId("sampling").disabled = loading || Boolean(active);
+  byId("send").disabled = !temperature.validity.valid || loading || Boolean(active) || !message.value.trim() || !model.value.trim();
+  byId("delete-chat").hidden = !selected;
+  byId("delete-chat").disabled = loading || Boolean(active);
   byId("stop").hidden = !active;
   provider.disabled = model.disabled = loading || Boolean(active);
   byId("selection").textContent = label(modelId());
@@ -244,10 +259,11 @@ form.onsubmit = async event => {
   message.focus();
   request.note.textContent = "Responding…";
   byId("status").textContent = "Waiting for reply";
+  if (pendingRetry && pendingRetry.body.temperature !== temperatureValue()) pendingRetry = null;
   const retry = pendingRetry?.body.message === user.content && pendingRetry.body.model === modelId() ? pendingRetry : null;
   const id = retry?.id || selected || crypto.randomUUID();
   const version = navigation;
-  const body = retry?.body || { model: modelId(), message: user.content, exchangeId: crypto.randomUUID() };
+  const body = retry?.body || { temperature: temperatureValue(), model: modelId(), message: user.content, exchangeId: crypto.randomUUID() };
   pendingRetry = null;
   showError(null);
   try {
@@ -279,6 +295,25 @@ byId("stop").onclick = () => {
   active.controller.abort();
   finish(active, "Stopped");
   message.focus();
+};
+byId("delete-chat").onclick = async () => {
+  const id = selected;
+  if (!id || !window.confirm('Permanently delete “' + byId("title").textContent + '” and all its messages?')) return;
+  const version = navigation;
+  loading = true;
+  controls();
+  try {
+    await saving;
+    await api(endpoint + "/" + id, { method: "DELETE" });
+    if (selected === id) await openChat(null);
+    else await refresh();
+  } catch (error) {
+    if (navigation === version) {
+      loading = false;
+      controls();
+      showError(error);
+    }
+  }
 };
 byId("reset").onclick = () => openChat(null);
 openChat(localStorage.getItem(selectionKey));

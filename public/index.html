@@ -20,19 +20,26 @@
     <section class="workspace" aria-label="Chat workspace">
       <div class="tabs" role="tablist" aria-label="Workspace">
         <button role="tab" id="chat-tab" aria-controls="chat-panel" aria-selected="true">Chat</button>
-        <button role="tab" id="connection-tab" aria-controls="connection" aria-selected="false" tabindex="-1">Connection</button>
+        <button role="tab" id="connection-tab" aria-controls="connection" aria-selected="false" tabindex="-1">Model settings</button>
       </div>
       <p id="error" role="alert" hidden></p>
       <section id="connection" role="tabpanel" aria-labelledby="connection-tab" hidden>
-        <h2>Connection</h2>
+        <h2>Model settings</h2>
         <label for="provider">Provider</label>
         <select id="provider"><option>Ollama</option><option>OpenAI</option><option>Gemini</option></select>
         <label for="model">Model ID</label>
         <input id="model" value="gemma4:12b" autocomplete="off" spellcheck="false" aria-describedby="hint">
         <p id="hint">Find installed models with <code>ollama list</code>.</p>
+        <fieldset id="sampling">
+          <legend>Generation settings</legend>
+          <p>Leave blank to use the model default. Some models restrict temperature.</p>
+          <label for="temperature">Temperature</label>
+          <input id="temperature" type="number" min="0" max="2" step="any" placeholder="Model default" aria-describedby="temp-help">
+          <small id="temp-help">Lower values favor predictable wording. Higher values encourage variety.</small>
+        </fieldset>
       </section>
       <section id="chat-panel" role="tabpanel" aria-labelledby="chat-tab">
-        <div class="heading"><h1 id="title">Conversation</h1></div>
+        <div class="heading"><h1 id="title">Conversation</h1><button id="delete-chat" hidden>Delete chat</button></div>
         <div id="transcript" aria-label="Conversation transcript" tabindex="0">
           <div id="empty"><span class="glyph" aria-hidden="true">↗</span><h2>Start a conversation</h2><p>Send a message to your selected model.</p></div>
         </div>

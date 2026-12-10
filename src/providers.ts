@@ -26,12 +26,15 @@ export async function callProvider(chat: ChatRequest, config: Config, signal: Ab
   let body: unknown;
   const headers = new Headers({ "Content-Type": "application/json" });
   const missingKey = (name: string) => new GatewayError(503, "missing_credentials", name + " is unset.");
+  const { temperature } = chat.sampling;
   if (chat.provider === "gemini") {
     if (!config.geminiKey) throw missingKey("GEMINI_API_KEY");
     headers.set("x-goog-api-key", config.geminiKey);
     const method = chat.stream ? "streamGenerateContent?alt=sse" : "generateContent";
     url = config.geminiUrl + "/models/" + encodeURIComponent(chat.id) + ":" + method;
-    body = geminiBody(chat.messages);
+    body = { ...geminiBody(chat.messages), ...(temperature !== undefined && {
+      generationConfig: { temperature },
+    }) };
   } else {
     const openai = chat.provider === "openai";
     if (openai) {
@@ -39,7 +42,7 @@ export async function callProvider(chat: ChatRequest, config: Config, signal: Ab
       headers.set("Authorization", "Bearer " + config.openaiKey);
     }
     url = (openai ? config.openaiUrl : config.ollamaUrl) + "/chat/completions";
-    body = { model: chat.id, messages: chat.messages, stream: chat.stream };
+    body = { model: chat.id, messages: chat.messages, stream: chat.stream, temperature };
   }
   const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
   if (response.status === 429) throw new GatewayError(429, "rate_limited", "Provider quota or rate limit reached.");

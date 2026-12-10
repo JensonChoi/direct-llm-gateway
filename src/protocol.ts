@@ -38,6 +38,17 @@ export function parseModel(model: unknown) {
   return { provider: provider as "openai" | "gemini" | "ollama", id };
 }
 
+export type Sampling = { temperature?: number };
+
+export function parseSampling(input: unknown): Sampling {
+  const { temperature } = record(input);
+  if (temperature === undefined) return {};
+  if (typeof temperature !== "number" || !Number.isFinite(temperature) || temperature < 0 || temperature > 2) {
+    invalid("Temperature must be a number between 0 and 2.");
+  }
+  return { temperature };
+}
+
 export function parseRequest(input: unknown) {
   const { model, messages, stream = false } = record(input);
   const route = parseModel(model);
@@ -49,7 +60,7 @@ export function parseRequest(input: unknown) {
     if (typeof content !== "string") invalid("Message content must be text.");
     return { role, content };
   });
-  return { ...route, messages: turns, stream };
+  return { ...route, sampling: parseSampling(input), messages: turns, stream };
 }
 export type ChatRequest = ReturnType<typeof parseRequest>;
 
@@ -85,6 +96,6 @@ export function historyExchange(input: unknown) {
   if (typeof message !== "string" || !message.trim()) invalid("Expected a non-empty message.");
   return {
     exchangeId: historyId(exchangeId),
-    chat: parseRequest({ model, messages: [{ role: "user", content: message }], stream: true }),
+    chat: parseRequest({ ...parseSampling(input), model, messages: [{ role: "user", content: message }], stream: true }),
   };
 }
