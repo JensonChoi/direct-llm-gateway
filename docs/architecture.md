@@ -1,6 +1,6 @@
 # Direct LLM Gateway architecture
 
-The gateway is a single Node.js process. A local client sends text messages to `POST /v1/chat/completions` and chooses an upstream with a model name such as `ollama/llama3.2`. The gateway makes one provider request and returns a single choice as JSON or as a sequence of server-sent events (SSE). The client supplies the conversation history on each request.
+The gateway is a single Node.js process. A local client sends text messages to `POST /v1/chat/completions` and chooses an upstream with a model name such as `ollama/llama3.2`. The gateway makes one provider request and returns a single choice as JSON or as a sequence of server-sent events (SSE). Direct clients supply the messages for each request. The browser chat uses same-origin history routes that assemble the conversation from SQLite.
 
 ## Process and module boundaries
 
@@ -8,12 +8,15 @@ The gateway is a single Node.js process. A local client sends text messages to `
 flowchart LR
     Env["Environment variables"] --> Main
     Client["Local HTTP client"] -->|POST| Server
+    Browser["Browser chat"] -->|/api/conversations| Server
     subgraph Gateway["Node.js gateway"]
         Main["main.ts<br/>Build Config and bind listener"] -->|createGateway| Server["server.ts<br/>Read body, manage deadline, write response"]
         Server -->|parseRequest| Protocol["protocol.ts<br/>Validate input and decode SSE frames"]
         Server -->|callProvider, completion, streamChoices| Providers["providers.ts<br/>Route, authenticate and normalize"]
+        Server --> History["history.ts<br/>Store exchanges and assemble context"]
         Providers -->|events| Protocol
     end
+    History --> DB[(SQLite)]
     Providers -->|Bearer token| OpenAI["OpenAI API"]
     Providers -->|Google API key| Gemini["Gemini API"]
     Providers -->|Keyless HTTP by default| Ollama["Ollama OpenAI-compatible API"]
@@ -21,9 +24,25 @@ flowchart LR
 
 [main.ts](../src/main.ts) binds to `127.0.0.1` on `PORT` (default `3000`). It sets the upstream deadline to 120 seconds. [server.ts](../src/server.ts) accepts configuration and a log function through `createGateway`. This lets the [HTTP tests](../test/gateway.test.ts) exercise the listener against loopback providers.
 
+## Browser chat history
+
+The browser stores the selected conversation ID in local storage. Transcripts and model settings live in SQLite, so another browser profile or a gateway on a different port can reopen the same chats when it uses the same database file. The gateway opens the database on the first history request and takes an exclusive lock. The default path is `~/.direct-llm-gateway/history.sqlite`, configurable with `CHAT_HISTORY_DB_PATH`.
+
+| Route | Behavior |
+| --- | --- |
+| `GET /api/conversations` | List conversations by most recent message activity. |
+| `GET /api/conversations/{id}` | Read model settings and exchanges in transcript order. |
+| `PATCH /api/conversations/{id}` | Save the provider-prefixed model and optional temperature. |
+| `POST /api/conversations/{id}/exchanges` | Submit a message, model, stable exchange ID, and optional temperature. The first send creates the chat. |
+| `DELETE /api/conversations/{id}` | Delete the chat and its exchanges in one transaction. Retain its ID to prevent a stale tab from recreating it. |
+
+On submission, the gateway starts a transaction, reads the selected chat’s completed exchanges, and records the new user message and model. A duplicate exchange ID or a second send while a reply is active returns HTTP 409. The gateway commits before acknowledging the send with the SSE comment `: saved`. It then calls the provider with the completed history followed by the new message.
+
+The gateway persists each text delta before forwarding it and marks the exchange complete before emitting `[DONE]`. A disconnect stops the exchange. A provider failure leaves a partial reply marked interrupted, or marks the exchange failed if no text arrived. Errors after acknowledgement reach a connected browser as an SSE error payload. When the database next opens, recovery marks any remaining active exchanges interrupted.
+
 ## Routing and translation
 
-The server matches the HTTP method and URL exactly, then reads up to 1 MiB before parsing JSON. [protocol.ts](../src/protocol.ts) splits the model at the first slash and validates the provider and nonblank model ID. It requires a nonempty message array, a supported role (`system`, `user`, or `assistant`), and string content for each turn. The optional boolean `stream` defaults to false.
+The server matches the HTTP method and URL exactly, then reads up to 1 MiB before parsing JSON. [protocol.ts](../src/protocol.ts) splits the model at the first slash and validates the provider and nonblank model ID. It requires a nonempty message array, a supported role (`system`, `user`, or `assistant`), and string content for each turn. For direct completions, the optional boolean `stream` defaults to false. Both completion paths accept a finite temperature from 0 through 2. The adapter sends it as `temperature` to OpenAI and Ollama and as `generationConfig.temperature` to Gemini. Omitting it uses the model default.
 
 [providers.ts](../src/providers.ts) constructs fresh headers for each outbound POST and rejects redirects. Only the selected cloud route requires its key.
 
@@ -35,7 +54,7 @@ The server matches the HTTP method and URL exactly, then reads up to 1 MiB befor
 
 Gemini requires at least one conversation turn and rejects a system message after a conversation turn. On the return path, the adapter reads the first candidate, concatenates text parts in order, skips parts marked as thoughts, and maps `STOP` to `stop` and `MAX_TOKENS` to `length`. A complete Gemini answer requires visible text and a recognized finish reason.
 
-## Request lifecycle
+## Direct completion lifecycle
 
 ```mermaid
 sequenceDiagram
@@ -89,13 +108,15 @@ flowchart TD
     Close["Client disconnect or deadline"] --> Abort["Abort upstream fetch and interrupt drain wait"]
 ```
 
-The server commits HTTP 200 when it has the first choice to emit, or when a stream completes successfully with no choices. This preserves the ability to send a JSON error for an invalid first event. OpenAI and Ollama require an upstream `[DONE]` marker. Gemini requires a recognized finish, some visible text by that finish, and no subsequent data event. An incomplete SSE frame at end of input fails decoding.
+For direct streams, the server commits HTTP 200 when it has the first choice to emit, or when a stream completes successfully with no choices. This preserves the ability to send a JSON error for an invalid first event. OpenAI and Ollama require an upstream `[DONE]` marker. Gemini requires a recognized finish, some visible text by that finish, and no subsequent data event. An incomplete SSE frame at end of input fails decoding.
 
 ## Failure handling and observability
 
 | Condition before response headers are sent | Client HTTP status and error code |
 | --- | --- |
-| Unmatched method or URL | 404 `not_found` |
+| Unknown endpoint or missing conversation | 404 `not_found` |
+| Unsupported history operation | 405 `method_not_allowed` |
+| History storage failure | 500 `storage_failure` |
 | Malformed JSON, invalid chat fields or invalid Gemini conversation order | 400 `invalid_request` |
 | Unsupported provider prefix | 400 `unknown_provider` |
 | Body exceeds 1 MiB | 413 `request_too_large` |

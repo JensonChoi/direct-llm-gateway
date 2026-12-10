@@ -26,8 +26,7 @@ export function record(value: unknown): Record<string, unknown> {
 type Role = "system" | "user" | "assistant";
 export type Message = { role: Role; content: string };
 
-export function parseRequest(input: unknown) {
-  const { model, messages, stream = false } = record(input);
+export function parseModel(model: unknown) {
   if (typeof model !== "string") invalid("Expected a provider-prefixed model.");
   const slash = model.indexOf("/");
   const provider = model.slice(0, slash);
@@ -36,6 +35,23 @@ export function parseRequest(input: unknown) {
   if (provider !== "openai" && provider !== "gemini" && provider !== "ollama") {
     throw new GatewayError(400, "unknown_provider", "Choose openai, gemini, or ollama.");
   }
+  return { provider: provider as "openai" | "gemini" | "ollama", id };
+}
+
+export type Sampling = { temperature?: number };
+
+export function parseSampling(input: unknown): Sampling {
+  const { temperature } = record(input);
+  if (temperature === undefined) return {};
+  if (typeof temperature !== "number" || !Number.isFinite(temperature) || temperature < 0 || temperature > 2) {
+    invalid("Temperature must be a number between 0 and 2.");
+  }
+  return { temperature };
+}
+
+export function parseRequest(input: unknown) {
+  const { model, messages, stream = false } = record(input);
+  const route = parseModel(model);
   if (typeof stream !== "boolean") invalid("stream must be a boolean.");
   if (!Array.isArray(messages) || !messages.length) invalid("Expected a non-empty messages array.");
   const turns = messages.map((message): Message => {
@@ -44,7 +60,7 @@ export function parseRequest(input: unknown) {
     if (typeof content !== "string") invalid("Message content must be text.");
     return { role, content };
   });
-  return { provider: provider as "openai" | "gemini" | "ollama", id, messages: turns, stream };
+  return { ...route, sampling: parseSampling(input), messages: turns, stream };
 }
 export type ChatRequest = ReturnType<typeof parseRequest>;
 
@@ -68,4 +84,18 @@ export async function* events(response: Response) {
     }
   }
   if (buffer || data.length) badUpstream();
+}
+
+export function historyId(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(value)) invalid("Invalid history ID.");
+  return value;
+}
+
+export function historyExchange(input: unknown) {
+  const { exchangeId, model, message } = record(input);
+  if (typeof message !== "string" || !message.trim()) invalid("Expected a non-empty message.");
+  return {
+    exchangeId: historyId(exchangeId),
+    chat: parseRequest({ ...parseSampling(input), model, messages: [{ role: "user", content: message }], stream: true }),
+  };
 }

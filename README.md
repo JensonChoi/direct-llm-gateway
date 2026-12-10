@@ -12,7 +12,17 @@ Use Node.js 24 or newer and npm. For a cloud route, copy `.env.example` to `.env
 npm ci && npm start
 ```
 
-Open the printed URL (default `http://127.0.0.1:3000/`) for the chat interface. Run `ollama list`, select Ollama in the browser, enter an installed model ID, and send a message. Replies appear as they arrive. Use Stop to interrupt a reply or New chat to clear the conversation. Reloading the page also clears it.
+Open the printed URL (default `http://127.0.0.1:3000/`) for the chat interface. On the **Model settings** tab, choose Ollama and enter a model ID from `ollama list`. Return to **Chat** to send a message. Replies stream into the transcript. **Stop** keeps the partial reply, and **New chat** opens an empty composer. Only completed exchanges from the selected chat are sent as context.
+
+Set **Temperature** between 0 and 2 to adjust how predictable the output is. Lower values favor likely wording and higher values encourage variety. A blank field uses the model default. Each conversation saves its own temperature. Direct requests accept an optional top-level field such as `"temperature": 0.2`. Some models restrict custom temperatures.
+
+## Save and resume chats
+
+The gateway creates `~/.direct-llm-gateway/history.sqlite` the first time a browser uses history. Set `CHAT_HISTORY_DB_PATH` in your environment or `.env` to choose a different file. Run one gateway per database file. Direct requests to `POST /v1/chat/completions` do not open the database or save messages.
+
+To permanently remove a saved conversation and its messages, open it, choose **Delete chat**, and confirm.
+
+Reload to resume the last chat selected in that browser. To resume from a fresh browser profile or after restarting on another port, open the gateway URL and choose a title in the sidebar. On narrow screens, open **Chat history** first. The SQLite file holds the shared transcripts and per-chat model settings. Each browser origin remembers its own selection.
 
 ## Try a request
 
@@ -46,7 +56,7 @@ Ordinary responses contain `choices[0].message.content`. With `stream: true`, re
 
 ## Follow the implementation
 
-Start with request validation and SSE decoding in `src/protocol.ts`. Follow the selected route into `src/providers.ts` to see provider-specific authentication, Gemini message translation, and finish reasons. The HTTP handler in `src/server.ts` connects client disconnects and the two-minute request timeout to upstream cancellation.
+Start with request validation and SSE decoding in `src/protocol.ts`. Follow the selected route into `src/providers.ts` to see provider-specific authentication, Gemini message translation, and finish reasons. The HTTP handler in `src/server.ts` connects client disconnects and the two-minute request timeout to upstream cancellation. For the history routes, SQLite transactions, and stream recovery, see the [architecture guide](docs/architecture.md).
 
 Install the browser test runtime once with `npx playwright install chromium`. Run `npm test` for offline HTTP tests against loopback mock providers, and `npm run typecheck` for the strict TypeScript check. The streaming test makes the mock wait until the client reads its first event before sending the second.
 
