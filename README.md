@@ -2,6 +2,8 @@
 
 Send text conversations to OpenAI, Google Gemini, or local Ollama through one HTTP endpoint. The prefix in `model` selects the provider. The gateway binds to `127.0.0.1:3000` and sends each request directly to the selected provider.
 
+This project is inspired by OpenRouter’s approach to accessing multiple LLM providers through a single API.
+
 ## Start
 
 Use Node.js 24 or newer and npm. For a cloud route, copy `.env.example` to `.env` and fill in its API key, or export the key in your shell. Ollama requires only a running local Ollama server and an installed chat model.
@@ -20,12 +22,13 @@ curl -N http://127.0.0.1:3000/v1/chat/completions \
   -d '{"model":"ollama/gemma4:12b","messages":[{"role":"user","content":"Say hello in one sentence."}],"stream":true}'
 ```
 
-**OpenAI.** Set `OPENAI_API_KEY` before starting the gateway.
+**OpenAI.** Set `OPENAI_API_KEY` before starting the gateway. Set `OPENAI_MODEL` to the model ID you want to use.
 
 ```sh
+OPENAI_MODEL=gpt-5.4-mini
 curl http://127.0.0.1:3000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"Say hello in one sentence."}]}'
+  -d "{\"model\":\"openai/${OPENAI_MODEL}\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in one sentence.\"}]}"
 ```
 
 **Gemini.** Set `GEMINI_API_KEY` before startup. Google lists standard input and output for the example model as free-tier eligible. Change the shell variable to try another text model. [Google Gemini API pricing](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite)
@@ -44,3 +47,7 @@ Ordinary responses contain `choices[0].message.content`. With `stream: true`, re
 Start with request validation and SSE decoding in `src/protocol.ts`. Follow the selected route into `src/providers.ts` to see provider-specific authentication, Gemini message translation, and finish reasons. The HTTP handler in `src/server.ts` connects client disconnects and the two-minute request timeout to upstream cancellation.
 
 Run `npm test` for offline HTTP tests against loopback mock providers, and `npm run typecheck` for the strict TypeScript check. The streaming test makes the mock wait until the client reads its first event before sending the second.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
