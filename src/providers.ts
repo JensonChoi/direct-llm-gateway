@@ -3,7 +3,7 @@ import type { ChatRequest, Message } from "./protocol.ts";
 
 export type Config = {
   openaiUrl: string; geminiUrl: string; ollamaUrl: string;
-  openaiKey?: string; geminiKey?: string; timeoutMs: number;
+  historyPath?: string; openaiKey?: string; geminiKey?: string; timeoutMs: number;
 };
 
 export function geminiBody(messages: Message[]) {

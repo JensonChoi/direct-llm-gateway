@@ -12,7 +12,13 @@ Use Node.js 24 or newer and npm. For a cloud route, copy `.env.example` to `.env
 npm ci && npm start
 ```
 
-Open the printed URL (default `http://127.0.0.1:3000/`) for the chat interface. Run `ollama list`, select Ollama in the browser, enter an installed model ID, and send a message. Replies appear as they arrive. Use Stop to interrupt a reply or New chat to clear the conversation. Reloading the page also clears it.
+Open the printed URL (default `http://127.0.0.1:3000/`) for the chat interface. On the **Connection** tab, choose Ollama and enter a model ID from `ollama list`. Return to **Chat** to send a message. Replies stream into the transcript. **Stop** keeps the partial reply, and **New chat** opens an empty composer. Only completed exchanges from the selected chat are sent as context.
+
+## Save and resume chats
+
+The gateway creates `~/.direct-llm-gateway/history.sqlite` the first time a browser uses history. Set `CHAT_HISTORY_DB_PATH` in your environment or `.env` to choose a different file. Run one gateway per database file. Direct requests to `POST /v1/chat/completions` do not open the database or save messages.
+
+Reload to resume the last chat selected in that browser. To resume from a fresh browser profile or after restarting on another port, open the gateway URL and choose a title in the sidebar. On narrow screens, open **Chat history** first. The SQLite file holds the shared transcripts and connection settings. Each browser origin remembers its own selection.
 
 ## Try a request
 

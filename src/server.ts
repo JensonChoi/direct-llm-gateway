@@ -2,9 +2,10 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
-import { GatewayError, invalid, parseRequest } from "./protocol.ts";
+import { GatewayError, historyExchange, historyId, invalid, parseModel, parseRequest, record } from "./protocol.ts";
 import { callProvider, completion, streamChoices } from "./providers.ts";
 import type { Config } from "./providers.ts";
+import { History } from "./history.ts";
 
 const assets = new Map([
   ["/", ["index.html", "text/html"]],
@@ -30,7 +31,10 @@ function json(res: ServerResponse, status: number, value: unknown) {
 }
 
 export function createGateway(config: Config, log = console.info) {
-  return createServer(async (req, res) => {
+  const history = new History(config.historyPath);
+  let requests = 0;
+  let closed = false;
+  const server = createServer(async (req, res) => {
     const asset = req.method === "GET" && assets.get(req.url ?? "");
     if (asset) {
       try {
@@ -42,12 +46,15 @@ export function createGateway(config: Config, log = console.info) {
       }
       return;
     }
-    if (req.url !== "/v1/chat/completions" || req.method !== "POST") {
+    const route = /^\/api\/conversations(?:\/([^/]+)(\/exchanges)?)?$/.exec(req.url ?? "");
+    if (!route && (req.url !== "/v1/chat/completions" || req.method !== "POST")) {
       json(res, 404, { error: { code: "not_found", message: "Use POST /v1/chat/completions." } });
       return;
     }
+    requests++;
     const started = performance.now();
     const upstream = new AbortController();
+    let exchange: string | undefined;
     let timer: NodeJS.Timeout | undefined;
     let disconnected = false;
     let timedOut = false;
@@ -61,7 +68,36 @@ export function createGateway(config: Config, log = console.info) {
       }
     });
     try {
-      const chat = parseRequest(await readJson(req));
+      let chat;
+      if (route) {
+        if (req.headers.origin && req.headers.origin !== "http://" + req.headers.host) {
+          throw new GatewayError(403, "origin_denied", "Use the gateway origin.");
+        }
+        const id = route[1] && historyId(route[1]);
+        res.setHeader("Cache-Control", "no-store");
+        if (req.method === "GET" && !route[2]) {
+          return json(res, 200, id ? history.read(id) : history.list());
+        }
+        if (!id || (route[2] ? req.method !== "POST" : req.method !== "PATCH")) {
+          throw new GatewayError(405, "method_not_allowed", "Unsupported history operation.");
+        }
+        if (req.headers["content-type"]?.split(";")[0] !== "application/json") invalid("Expected application/json.");
+        const input = await readJson(req);
+        if (!route[2]) {
+          const { model } = record(input);
+          const route = parseModel(model);
+          history.configure(id, route.provider + "/" + route.id);
+          return json(res, 200, { saved: true });
+        }
+        const submission = historyExchange(input);
+        chat = submission.chat;
+        chat.messages = history.begin(id, submission.exchangeId, chat);
+        exchange = submission.exchangeId;
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+        res.write(": saved\n\n");
+      } else {
+        chat = parseRequest(await readJson(req));
+      }
       provider = chat.provider;
       model = chat.id;
       timer = setTimeout(() => { timedOut = true; upstream.abort(); }, config.timeoutMs);
@@ -69,27 +105,43 @@ export function createGateway(config: Config, log = console.info) {
       if (chat.stream) {
         for await (const choice of streamChoices(chat, response)) {
           if (!res.headersSent) res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+          if (exchange && choice.delta.content) history.append(exchange, choice.delta.content);
           const event = "data: " + JSON.stringify({ choices: [choice] }) + "\n\n";
           if (!res.write(event)) await once(res, "drain", { signal: upstream.signal });
         }
         if (!res.headersSent) res.writeHead(200, { "Content-Type": "text/event-stream" });
+        upstream.signal.throwIfAborted();
+        if (exchange) history.finish(exchange, "completed");
         res.end("data: [DONE]\n\n");
       } else {
         json(res, 200, { choices: [completion(chat, await response.json())] });
       }
     } catch (cause) {
-      const error = timedOut ? new GatewayError(504, "timeout", "Provider request timed out.")
+      let error = timedOut ? new GatewayError(504, "timeout", "Provider request timed out.")
         : cause instanceof GatewayError ? cause
         : new GatewayError(502, "upstream_failure", "Provider request or response failed.");
+      if (exchange) {
+        try { history.finish(exchange, disconnected ? "stopped" : "failed"); }
+        catch (storageError) {
+          if (storageError instanceof GatewayError) error = storageError;
+        }
+      }
       outcome = disconnected ? "client_disconnected" : error.code;
       if (!disconnected && !res.destroyed) {
-        if (res.headersSent) res.end();
+        if (res.headersSent && exchange) res.end("data: " + JSON.stringify({ error: { code: error.code, message: error.message } }) + "\n\n");
+        else if (res.headersSent) res.end();
         else json(res, error.status, { error: { code: error.code, message: error.message } });
       }
     } finally {
+      if (--requests === 0 && closed) history.close();
       clearTimeout(timer);
       upstream.abort();
       log(JSON.stringify({ provider, model, elapsed_ms: Math.round(performance.now() - started), outcome }));
     }
   });
+  server.once("close", () => {
+    closed = true;
+    if (!requests) history.close();
+  });
+  return server;
 }

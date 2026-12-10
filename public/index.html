@@ -11,24 +11,39 @@
   <header><div class="brand"><span class="mark" aria-hidden="true">↗</span> Direct</div><span class="host">Local LLM gateway</span></header>
   <main>
     <aside>
-      <h2>Connection</h2>
-      <label for="provider">Provider</label>
-      <select id="provider"><option>Ollama</option><option>OpenAI</option><option>Gemini</option></select>
-      <label for="model">Model ID</label>
-      <input id="model" value="gemma4:12b" autocomplete="off" spellcheck="false" aria-describedby="hint">
-      <p id="hint">Find installed models with <code>ollama list</code>.</p>
+      <button id="toggle" aria-expanded="false" aria-controls="sidebar">Chat history</button>
+      <nav id="sidebar" aria-label="Chat history">
+        <button id="reset">+ New chat</button>
+        <div id="chats"></div>
+      </nav>
     </aside>
-    <section class="workspace" aria-labelledby="title">
-      <div class="heading"><h1 id="title">Conversation</h1><button id="reset">+ New chat</button></div>
-      <div id="transcript" aria-label="Conversation transcript" tabindex="0">
-        <div id="empty"><span class="glyph" aria-hidden="true">↗</span><h2>Start a conversation</h2><p>Send a message to your selected model.</p></div>
+    <section class="workspace" aria-label="Chat workspace">
+      <div class="tabs" role="tablist" aria-label="Workspace">
+        <button role="tab" id="chat-tab" aria-controls="chat-panel" aria-selected="true">Chat</button>
+        <button role="tab" id="connection-tab" aria-controls="connection" aria-selected="false" tabindex="-1">Connection</button>
       </div>
-      <form>
-        <label class="sr" for="message">Message</label>
-        <textarea id="message" rows="2" placeholder="Write a message…"></textarea>
-        <div class="actions"><small>Ctrl / ⌘ + Enter to send</small><button type="button" id="stop" hidden>Stop</button><button id="send" disabled>Send ↗</button></div>
-      </form>
-      <span class="sr" role="status" id="status"></span>
+      <p id="error" role="alert" hidden></p>
+      <section id="connection" role="tabpanel" aria-labelledby="connection-tab" hidden>
+        <h2>Connection</h2>
+        <label for="provider">Provider</label>
+        <select id="provider"><option>Ollama</option><option>OpenAI</option><option>Gemini</option></select>
+        <label for="model">Model ID</label>
+        <input id="model" value="gemma4:12b" autocomplete="off" spellcheck="false" aria-describedby="hint">
+        <p id="hint">Find installed models with <code>ollama list</code>.</p>
+      </section>
+      <section id="chat-panel" role="tabpanel" aria-labelledby="chat-tab">
+        <div class="heading"><h1 id="title">Conversation</h1></div>
+        <div id="transcript" aria-label="Conversation transcript" tabindex="0">
+          <div id="empty"><span class="glyph" aria-hidden="true">↗</span><h2>Start a conversation</h2><p>Send a message to your selected model.</p></div>
+        </div>
+        <form>
+          <small id="selection"></small>
+          <label class="sr" for="message">Message</label>
+          <textarea id="message" rows="2" placeholder="Write a message…"></textarea>
+          <div class="actions"><small>Ctrl / ⌘ + Enter to send</small><button type="button" id="stop" hidden>Stop</button><button id="send" disabled>Send ↗</button></div>
+        </form>
+        <span class="sr" role="status" id="status"></span>
+      </section>
     </section>
   </main>
 </body>

@@ -1,5 +1,9 @@
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { RequestListener, Server } from "node:http";
@@ -13,6 +17,7 @@ async function listen(t: TestContext, server: Server) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => {
+    if (!server.listening) return;
     const closed = once(server, "close");
     server.close();
     server.closeAllConnections();
@@ -28,18 +33,25 @@ const candidate = (text: string, finishReason?: string) => ({
 });
 const event = (body: unknown) => "data: " + JSON.stringify(body) + "\n\n";
 
+async function historyFile(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), "gateway-history-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return join(directory, "history.sqlite");
+}
+
 async function fixture(t: TestContext, handler: RequestListener, overrides: Partial<Config> = {}) {
+  const historyPath = overrides.historyPath ?? await historyFile(t);
   const base = await listen(t, createServer(handler));
   const logs: string[] = [];
   const gateway = createGateway({
-    openaiUrl: base + "/openai", geminiUrl: base + "/gemini", ollamaUrl: base + "/ollama",
+    historyPath, openaiUrl: base + "/openai", geminiUrl: base + "/gemini", ollamaUrl: base + "/ollama",
     openaiKey: "openai-secret", geminiKey: "gemini-secret", timeoutMs: 3000, ...overrides,
   }, (line: string) => logs.push(line));
   const url = await listen(t, gateway) + "/v1/chat/completions";
   function post(body: unknown, signal?: AbortSignal) {
     return fetch(url, { method: "POST", body: JSON.stringify(body), signal, headers: { "Content-Type": "application/json" } });
   }
-  return { url, logs, post, chat: (model: string, stream = false, signal?: AbortSignal) => post({ model, messages, stream }, signal) };
+  return { url, gateway, historyPath, logs, post, chat: (model: string, stream = false, signal?: AbortSignal) => post({ model, messages, stream }, signal) };
 }
 
 for (const provider of ["openai", "ollama"]) {
@@ -243,11 +255,15 @@ test("browser streams incrementally, recovers from failures and sends only compl
     await page.getByRole("button", { name: "Send" }).click();
   };
   const done = () => page.getByText("Reply complete", { exact: true }).waitFor();
+  await page.click("#connection-tab");
   await page.selectOption("#provider", "OpenAI");
+  await page.click("#chat-tab");
   await send("Start");
   await page.locator("article").getByText(/OPENAI_API_KEY is unset/).waitFor();
+  await page.click("#connection-tab");
   await page.selectOption("#provider", "Ollama");
   await page.fill("#model", "example:4b");
+  await page.click("#chat-tab");
   await send("Start");
   await page.getByText("First", { exact: true }).waitFor();
   release.resolve();
@@ -271,9 +287,220 @@ test("browser streams incrementally, recovers from failures and sends only compl
   ] });
   await send("Reset");
   await page.locator("article.assistant").last().getByText("First", { exact: true }).waitFor();
+  await page.click("#toggle");
   await page.getByRole("button", { name: "New chat" }).click();
   await send("Fresh");
   await done();
   assert.equal(await page.locator("article").count(), 2);
   assert.deepEqual(requests.at(-1)?.messages, [{ role: "user", content: "Fresh" }]);
+});
+
+function submit(url: string, id: string, exchangeId: string, message: string, signal?: AbortSignal) {
+  return fetch(new URL("/api/conversations/" + id + "/exchanges", url), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "ollama/m", exchangeId, message }), signal,
+  });
+}
+
+test("CLI leaves storage unopened, and competing or repeated exchange IDs never dispatch twice", async t => {
+  const gate = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  const { url, chat, historyPath } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    seen.push(body.messages.at(-1).content);
+    if (!body.stream) return res.end(JSON.stringify(answer));
+    res.write(event({ choices: [{ delta: { content: "partial" } }] }));
+    await gate.promise;
+    res.end("data: [DONE]\n\n");
+  });
+  assert.equal((await chat("ollama/m")).status, 200);
+  await assert.rejects(stat(historyPath), { code: "ENOENT" });
+  try {
+    const first = await submit(url, "one", "exchange", "first");
+    const reader = first.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let text = "";
+    while (!text.includes("partial")) text += (await reader.read()).value;
+    assert.equal((await submit(url, "one", "another", "second")).status, 409);
+    assert.equal((await submit(url, "one", "exchange", "first")).status, 409);
+    gate.resolve();
+    while (!text.includes("[DONE]")) text += (await reader.read()).value;
+    assert.equal((await submit(url, "one", "exchange", "first")).status, 409);
+    const transcript = await (await fetch(new URL("/api/conversations/one", url))).json();
+    assert.deepEqual(transcript.exchanges, [
+      { id: "exchange", model: "ollama/m", user: "first", assistant: "partial", status: "completed" },
+    ]);
+    assert.deepEqual(seen, ["private prompt", "first"]);
+  } finally { gate.resolve(); }
+});
+
+test("an unfinished exchange is recovered with its partial reply and excluded from provider context", async t => {
+  const historyPath = await historyFile(t);
+  const first = await fixture(t, (_req, res) => res.end("data: [DONE]\n\n"), { historyPath });
+  await (await submit(first.url, "chat", "first", "unfinished")).text();
+  await new Promise<void>(resolve => first.gateway.close(() => resolve()));
+  // Seed the durable state a process leaves when it exits between two deltas.
+  const db = new DatabaseSync(historyPath);
+  db.exec("UPDATE exchanges SET status = 'active', assistant = 'saved fragment'");
+  db.close();
+  let context;
+  const next = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    context = JSON.parse(Buffer.concat(chunks).toString()).messages;
+    res.end("data: [DONE]\n\n");
+  }, { historyPath });
+  const chat = await (await fetch(new URL("/api/conversations/chat", next.url))).json();
+  assert.equal(chat.exchanges[0].status, "interrupted");
+  assert.equal(chat.exchanges[0].assistant, "saved fragment");
+  await (await submit(next.url, "chat", "second", "continue")).text();
+  assert.deepEqual(context, [{ role: "user", content: "continue" }]);
+});
+
+test("the browser reports a storage failure and leaves CLI completions available", async t => {
+  const { url, chat } = await fixture(t, (_req, res) => res.end(JSON.stringify(answer)), { historyPath: tmpdir() });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  await page.getByRole("alert").getByText(/Unable to read or save chat history/).waitFor();
+  assert.equal((await chat("ollama/m")).status, 200);
+});
+
+test("fresh Chromium profiles resume isolated chats after the gateway changes port", { timeout: 30000 }, async t => {
+  const historyPath = await historyFile(t);
+  const cancelled = Promise.withResolvers<void>();
+  const requests: { model: string; messages: { role: string; content: string }[] }[] = [];
+  const handler: RequestListener = async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    requests.push(body);
+    const prompt = body.messages.at(-1).content;
+    res.write(event({ choices: [{ delta: { content: "Answer to " + prompt } }] }));
+    if (prompt === "Slow") res.once("close", cancelled.resolve);
+    else res.end("data: [DONE]\n\n");
+  };
+  const first = await fixture(t, handler, { historyPath });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", first.url).href);
+  async function send(tab: typeof page, prompt: string) {
+    await tab.fill("#message", prompt);
+    await tab.click("#send");
+  }
+  const done = (tab: typeof page) => tab.getByText("Reply complete", { exact: true }).waitFor();
+  await page.fill("#message", "Older");
+  await page.click("#connection-tab");
+  await page.fill("#model", "local/first");
+  await page.keyboard.press("Tab");
+  await page.click("#chat-tab");
+  assert.equal(await page.inputValue("#message"), "Older");
+  await page.click("#send");
+  await done(page);
+  await page.click("#reset");
+  assert.equal(await page.locator("#chats button").count(), 1);
+  await send(page, "Newer");
+  await done(page);
+  await page.reload();
+  await page.getByText("Answer to Newer").waitFor();
+  assert.deepEqual(await page.locator("#chats button").allTextContents(), ["Newer", "Older"]);
+  assert.equal(await page.locator("#chats [aria-current]").textContent(), "Newer");
+  const independent = await browser.newPage();
+  await independent.goto(new URL("/", first.url).href);
+  await independent.locator("#chats").getByRole("button", { name: "Older" }).click();
+  await independent.getByText("Answer to Older").waitFor();
+  await page.reload();
+  await page.getByText("Answer to Newer").waitFor();
+  assert.equal(await page.locator("#chats [aria-current]").textContent(), "Newer");
+  await independent.close();
+  await send(page, "Slow");
+  await page.getByText("Answer to Slow").waitFor();
+  await page.locator("#chats").getByRole("button", { name: "Older" }).click();
+  await cancelled.promise;
+  await page.getByText("Answer to Older").waitFor();
+  assert.equal(await page.locator("#transcript").getByText("Answer to Slow").count(), 0);
+  await page.close();
+  await new Promise<void>(resolve => first.gateway.close(() => resolve()));
+
+  const next = await fixture(t, handler, { historyPath });
+  assert.notEqual(new URL(next.url).port, new URL(first.url).port);
+  const fresh = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await fresh.goto(new URL("/", next.url).href);
+  await fresh.getByText("Start a conversation").waitFor();
+  await fresh.focus("#toggle");
+  await fresh.keyboard.press("Enter");
+  await fresh.locator("#chats").getByRole("button", { name: "Newer" }).click();
+  await fresh.getByText("Stopped", { exact: true }).waitFor();
+  await fresh.getByText("Answer to Slow").waitFor();
+  await fresh.click("#toggle");
+  await fresh.locator("#chats").getByRole("button", { name: "Older" }).click();
+  await fresh.getByText("Answer to Older").waitFor();
+  await fresh.fill("#message", "Continue");
+  await fresh.click("#connection-tab");
+  assert.equal(await fresh.inputValue("#model"), "local/first");
+  await fresh.fill("#model", "local/second");
+  await fresh.click("#chat-tab");
+  assert.equal(await fresh.inputValue("#message"), "Continue");
+  await fresh.reload();
+  await fresh.getByText("Answer to Older").waitFor();
+  assert.equal(await fresh.locator("#selection").textContent(), "Ollama · local/second");
+  await fresh.fill("#message", "Continue");
+  await fresh.click("#send");
+  await done(fresh);
+  assert.deepEqual(requests.at(-1), { model: "local/second", stream: true, messages: [
+    { role: "user", content: "Older" }, { role: "assistant", content: "Answer to Older" },
+    { role: "user", content: "Continue" },
+  ] });
+  await fresh.reload();
+  await fresh.getByText("Answer to Continue").waitFor();
+  assert.deepEqual(await fresh.locator("article.assistant h2").allTextContents(), ["Ollama · local/first", "Ollama · local/second"]);
+  assert.deepEqual(await fresh.locator("#chats button").allTextContents(), ["Older", "Newer"]);
+});
+
+test("a failed completion write keeps the partial transcript and emits a storage error before closing", async t => {
+  const historyPath = await historyFile(t);
+  const first = await fixture(t, () => {}, { historyPath });
+  await fetch(new URL("/api/conversations", first.url));
+  await new Promise<void>(resolve => first.gateway.close(() => resolve()));
+  const db = new DatabaseSync(historyPath);
+  db.exec(`CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON exchanges
+    WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'test write failure'); END`);
+  db.close();
+  const next = await fixture(t, (_req, res) => {
+    res.end(event({ choices: [{ delta: { content: "saved" } }] }) + "data: [DONE]\n\n");
+  }, { historyPath });
+  const body = await (await submit(next.url, "one", "exchange", "hello")).text();
+  assert.match(body, /"content":"saved"/);
+  assert.match(body, /"code":"storage_failure"/);
+  assert.doesNotMatch(body, /\[DONE\]/);
+  const chat = await (await fetch(new URL("/api/conversations/one", next.url))).json();
+  assert.equal(chat.exchanges[0].assistant, "saved");
+  assert.equal(chat.exchanges[0].status, "interrupted");
+});
+
+test("resubmitting after a lost acknowledgement reopens the saved exchange", async t => {
+  let calls = 0;
+  const { url } = await fixture(t, (_req, res) => {
+    calls++;
+    res.end(event({ choices: [{ delta: { content: "received" } }] }) + "data: [DONE]\n\n");
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("**/exchanges", async route => {
+    await route.fetch();
+    await route.abort();
+  }, { times: 1 });
+  await page.goto(new URL("/", url).href);
+  await page.fill("#message", "Once");
+  await page.click("#send");
+  await page.getByRole("alert").waitFor();
+  assert.equal(await page.inputValue("#message"), "Once");
+  await page.click("#send");
+  await page.getByText("received", { exact: true }).waitFor();
+  assert.equal(await page.locator("article").count(), 2);
+  assert.equal(calls, 1);
 });

@@ -37,11 +37,24 @@ textarea { width: 100%; resize: vertical; max-height: 25vh; padding: 5px; border
 .actions small { margin-right: auto; }
 #send { background: #224d3c; color: white; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+[hidden] { display: none !important; }
+#chat-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#title { overflow-wrap: anywhere; }
+.tabs { display: flex; gap: 6px; margin-bottom: 16px; }
+.tabs button[aria-selected="true"], #chats button[aria-current="page"] { background: #e0ebd9; border-color: #638768; }
+#sidebar { max-height: 78dvh; overflow-y: auto; padding: 4px; }
+#sidebar button { width: 100%; text-align: left; }
+#chats { display: grid; gap: 5px; margin-top: 14px; }
+#chats button { overflow-wrap: anywhere; }
+#connection { max-width: 460px; width: 100%; }
+#connection p { margin-top: 8px; font-size: 13px; }
+#error { background: #fae6df; padding: 10px; margin-bottom: 8px; }
+#toggle { display: none; }
 @media (max-width: 660px) {
   main { display: block; padding: 16px; }
-  aside { display: grid; grid-template-columns: 1fr 1.4fr; gap: 4px 12px; }
-  aside h2 { display: none; }
-  aside label { grid-row: 1; margin: 0; }
-  aside p { grid-column: span 2; margin: 4px 0 12px; }
-  .workspace { height: calc(100dvh - 195px); }
+  aside { margin-bottom: 12px; }
+  #toggle { display: inline-block; }
+  #toggle[aria-expanded="false"] + nav { display: none; }
+  #sidebar { max-height: 36dvh; }
+  .workspace { height: calc(100dvh - 142px); }
 }
