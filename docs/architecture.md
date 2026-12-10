@@ -1,0 +1,112 @@
+# Direct LLM Gateway architecture
+
+The gateway is a single Node.js process. A local client sends text messages to `POST /v1/chat/completions` and chooses an upstream with a model name such as `ollama/llama3.2`. The gateway makes one provider request and returns a single choice as JSON or as a sequence of server-sent events (SSE). The client supplies the conversation history on each request.
+
+## Process and module boundaries
+
+```mermaid
+flowchart LR
+    Env["Environment variables"] --> Main
+    Client["Local HTTP client"] -->|POST| Server
+    subgraph Gateway["Node.js gateway"]
+        Main["main.ts<br/>Build Config and bind listener"] -->|createGateway| Server["server.ts<br/>Read body, manage deadline, write response"]
+        Server -->|parseRequest| Protocol["protocol.ts<br/>Validate input and decode SSE frames"]
+        Server -->|callProvider, completion, streamChoices| Providers["providers.ts<br/>Route, authenticate and normalize"]
+        Providers -->|events| Protocol
+    end
+    Providers -->|Bearer token| OpenAI["OpenAI API"]
+    Providers -->|Google API key| Gemini["Gemini API"]
+    Providers -->|Keyless HTTP by default| Ollama["Ollama OpenAI-compatible API"]
+```
+
+[main.ts](../src/main.ts) binds to `127.0.0.1` on `PORT` (default `3000`). It sets the upstream deadline to 120 seconds. [server.ts](../src/server.ts) accepts configuration and a log function through `createGateway`. This lets the [HTTP tests](../test/gateway.test.ts) exercise the listener against loopback providers.
+
+## Routing and translation
+
+The server matches the HTTP method and URL exactly, then reads up to 1 MiB before parsing JSON. [protocol.ts](../src/protocol.ts) splits the model at the first slash and validates the provider and nonblank model ID. It requires a nonempty message array, a supported role (`system`, `user`, or `assistant`), and string content for each turn. The optional boolean `stream` defaults to false.
+
+[providers.ts](../src/providers.ts) constructs fresh headers for each outbound POST and rejects redirects. Only the selected cloud route requires its key.
+
+| Prefix | Upstream destination | Authentication | Request mapping |
+| --- | --- | --- | --- |
+| `openai/` | `https://api.openai.com/v1/chat/completions` | Bearer token from `OPENAI_API_KEY` | Send the stripped model ID, messages and stream flag. |
+| `ollama/` | `OLLAMA_BASE_URL` plus `/chat/completions`. The base defaults to `http://localhost:11434/v1`. | No gateway-supplied key | Same body as OpenAI. |
+| `gemini/` | `https://generativelanguage.googleapis.com/v1beta/models/{id}:generateContent` or `:streamGenerateContent?alt=sse` on the same model path | `x-goog-api-key` from `GEMINI_API_KEY` | URL-encode the model ID. Collect leading system messages in `systemInstruction.parts`. Map user and assistant turns to `contents` with roles `user` and `model` and one text part per turn. |
+
+Gemini requires at least one conversation turn and rejects a system message after a conversation turn. On the return path, the adapter reads the first candidate, concatenates text parts in order, skips parts marked as thoughts, and maps `STOP` to `stop` and `MAX_TOKENS` to `length`. A complete Gemini answer requires visible text and a recognized finish reason.
+
+## Request lifecycle
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as HTTP server
+    participant V as Request validator
+    participant A as Provider adapter
+    participant U as Selected upstream
+    C->>S: POST model, messages and optional stream
+    S->>S: Register disconnect handler and read bounded JSON body
+    S->>V: parseRequest
+    V-->>S: Provider, model ID, messages and stream flag
+    S->>S: Start upstream deadline
+    S->>A: callProvider with abort signal
+    A->>U: POST translated body and route-specific headers
+    U-->>A: HTTP response headers
+    A-->>S: Response after status check
+    alt Buffered completion
+        S->>S: Read complete JSON body
+        S->>A: completion with parsed payload
+        A-->>S: Assistant message and finish reason from first choice or candidate
+        S-->>C: HTTP 200 JSON with one choice
+    else Streaming completion
+        S->>A: Iterate streamChoices over response body
+        loop Each emitted choice
+            A-->>S: Normalized delta and finish reason
+            S-->>C: SSE data event with one choice
+        end
+        S-->>C: Final DONE event on successful termination
+    end
+    S->>S: Clear timer, abort remaining upstream work and log outcome
+```
+
+## Streaming and cancellation
+
+```mermaid
+flowchart TD
+    Bytes["Upstream body chunks"] --> Decode["TextDecoderStream preserves split UTF-8 characters"]
+    Decode --> Frame["Buffer partial lines, accept LF or CRLF,<br/>join data fields on blank line"]
+    Frame --> Route{"Provider"}
+    Route -->|OpenAI or Ollama| Choice["Read first choice delta<br/>Keep assistant role, text and finish reason"]
+    Route -->|Gemini| Candidate["Read first candidate<br/>Track visible text and terminal finish reason"]
+    Choice --> Emit["Write normalized choice as one SSE event"]
+    Candidate --> Emit
+    Emit --> Capacity{"Write buffer has capacity?"}
+    Capacity -->|Yes| Next["Request next choice"]
+    Capacity -->|No| Drain["Wait for drain with abort signal"]
+    Drain --> Next
+    Route -->|OpenAI or Ollama DONE marker| End["End client stream with DONE"]
+    Candidate -->|Valid finish followed by clean EOF| End
+    Close["Client disconnect or deadline"] --> Abort["Abort upstream fetch and interrupt drain wait"]
+```
+
+The server commits HTTP 200 when it has the first choice to emit, or when a stream completes successfully with no choices. This preserves the ability to send a JSON error for an invalid first event. OpenAI and Ollama require an upstream `[DONE]` marker. Gemini requires a recognized finish, some visible text by that finish, and no subsequent data event. An incomplete SSE frame at end of input fails decoding.
+
+## Failure handling and observability
+
+| Condition before response headers are sent | Client HTTP status and error code |
+| --- | --- |
+| Unmatched method or URL | 404 `not_found` |
+| Malformed JSON, invalid chat fields or invalid Gemini conversation order | 400 `invalid_request` |
+| Unsupported provider prefix | 400 `unknown_provider` |
+| Body exceeds 1 MiB | 413 `request_too_large` |
+| Selected provider key is unset | 503 `missing_credentials` |
+| Gemini reports a blocked prompt or recognized blocking finish reason | 422 `blocked_response` |
+| Provider returns HTTP 429 | 429 `rate_limited` |
+| Gateway deadline expires or provider returns HTTP 408 or 504 | 504 `timeout` |
+| Other unsuccessful provider status, fetch failure or malformed upstream response | 502 `upstream_failure` |
+
+Errors before headers use the JSON envelope `{ "error": { "code": "...", "message": "..." } }`. After streaming headers have been sent, a failure closes the stream without the success marker. A premature client close aborts the upstream operation. The upstream deadline starts after request validation and covers response consumption, including waits for the client's write buffer to drain.
+
+For requests matching the endpoint, the server logs one JSON record with `provider`, the stripped `model`, `elapsed_ms`, and `outcome`. Timing includes body reading. Routing fields remain null if parsing fails. Outcomes include `success`, gateway error codes, and `client_disconnected` when a disconnect leads to an error.
+
+See the [endpoint contract](prompts/001-mvp.md) and [runnable examples](../README.md).
