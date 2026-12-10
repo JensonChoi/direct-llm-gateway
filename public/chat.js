@@ -100,6 +100,33 @@ function remember(id) {
   else localStorage.removeItem(selectionKey);
 }
 
+function contextButton(reply, id, exchange) {
+  const details = document.createElement("details");
+  const label = document.createElement("summary");
+  label.textContent = "View context sent";
+  const content = document.createElement("div");
+  details.append(label, content);
+  reply.note.after(details);
+  let loaded = false;
+  details.ontoggle = async () => {
+    if (!details.open || loaded) return;
+    loaded = true;
+    content.textContent = "Loading…";
+    try {
+      const response = await api(endpoint + "/" + id + "/exchanges/" + exchange + "/context");
+      const { messages } = await response.json();
+      content.replaceChildren(...messages.map(message => {
+        const entry = document.createElement("p");
+        entry.textContent = message.role + "\n" + message.content;
+        return entry;
+      }));
+    } catch (error) {
+      loaded = false;
+      content.textContent = error.message;
+    }
+  };
+}
+
 function renderChat(chat) {
   temperature.value = chat.sampling?.temperature ?? "";
   const slash = chat.model.indexOf("/");
@@ -110,6 +137,12 @@ function renderChat(chat) {
     turn("user", "You", item.user);
     const reply = turn("assistant", label(item.model), item.assistant);
     reply.note.textContent = { active: "Reply in progress", stopped: "Stopped", failed: "Failed", interrupted: "Interrupted" }[item.status] || "";
+    if (item.hasContext) contextButton(reply, chat.id, item.id);
+    else if (item.status !== "active") {
+      const unavailable = document.createElement("small");
+      unavailable.textContent = "Context unavailable";
+      reply.note.after(unavailable);
+    }
   }
 }
 
@@ -225,6 +258,13 @@ async function readReply(response, request) {
       if (data === "[DONE]") return;
       const payload = JSON.parse(data);
       if (payload.error) throw new Error(payload.error.code === "upstream_failure" ? "Incomplete reply — " + payload.error.message : payload.error.message);
+      if (payload.status) {
+        const summarizing = payload.status === "summarizing";
+        request.note.textContent = summarizing ? "Summarizing earlier messages…" : "Responding…";
+        byId("status").textContent = request.note.textContent;
+        if (payload.status === "dispatching") contextButton(request, request.chatId, request.exchangeId);
+        continue;
+      }
       const content = payload.choices[0].delta.content;
       if (content) {
         const follow = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 48;
@@ -274,6 +314,8 @@ form.onsubmit = async event => {
     if (request !== active) return;
     remember(id);
     refresh().catch(error => { if (navigation === version) showError(error); });
+    request.chatId = id;
+    request.exchangeId = body.exchangeId;
     await readReply(response, request);
     if (request === active) finish(request, "");
   } catch (error) {

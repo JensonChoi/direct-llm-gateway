@@ -99,3 +99,23 @@ export function historyExchange(input: unknown) {
     chat: parseRequest({ ...parseSampling(input), model, messages: [{ role: "user", content: message }], stream: true }),
   };
 }
+
+export function contextConfig(env: NodeJS.ProcessEnv) {
+  function limit(value: unknown, key: string) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+      throw new Error(key + " must be a positive integer.");
+    }
+    return value;
+  }
+  const contextDefault = limit(Number(env.CHAT_CONTEXT_DEFAULT ?? 4096), "CHAT_CONTEXT_DEFAULT");
+  const parsed = JSON.parse(env.CHAT_CONTEXT_LIMITS ?? "{}");
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("CHAT_CONTEXT_LIMITS must be a JSON object keyed by provider/model.");
+  }
+  const contextLimits: Record<string, number> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    parseModel(key);
+    contextLimits[key] = limit(value, key);
+  }
+  return { contextDefault, contextLimits };
+}

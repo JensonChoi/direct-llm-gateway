@@ -10,6 +10,8 @@ import type { RequestListener, Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
+import { contextConfig } from "../src/protocol.ts";
+import type { Message } from "../src/protocol.ts";
 import { createGateway } from "../src/server.ts";
 import type { Config } from "../src/providers.ts";
 
@@ -39,9 +41,12 @@ async function historyFile(t: TestContext) {
   return join(directory, "history.sqlite");
 }
 
-async function fixture(t: TestContext, handler: RequestListener, overrides: Partial<Config> = {}) {
+async function fixture(t: TestContext, handler: RequestListener, overrides: Partial<Config> = {}, loaded: unknown[] = []) {
   const historyPath = overrides.historyPath ?? await historyFile(t);
-  const base = await listen(t, createServer(handler));
+  const base = await listen(t, createServer((req, res) => {
+    if (req.url === "/ollama/api/ps") return res.end(JSON.stringify({ models: loaded }));
+    handler(req, res);
+  }));
   const logs: string[] = [];
   const gateway = createGateway({
     historyPath, openaiUrl: base + "/openai", geminiUrl: base + "/gemini", ollamaUrl: base + "/ollama",
@@ -281,7 +286,7 @@ test("browser streams incrementally, recovers from failures and sends only compl
   }
   await send("Follow up");
   await done();
-  assert.deepEqual(requests.at(-1), { model: "example:4b", stream: true, messages: [
+  assert.deepEqual(requests.at(-1), { model: "example:4b", max_tokens: 1024, stream: true, messages: [
     { role: "user", content: "Start" }, { role: "assistant", content: "First fragment" },
     { role: "user", content: "Follow up" },
   ] });
@@ -295,10 +300,10 @@ test("browser streams incrementally, recovers from failures and sends only compl
   assert.deepEqual(requests.at(-1)?.messages, [{ role: "user", content: "Fresh" }]);
 });
 
-function submit(url: string, id: string, exchangeId: string, message: string, signal?: AbortSignal) {
+function submit(url: string, id: string, exchangeId: string, message: string, signal?: AbortSignal, model = "ollama/m") {
   return fetch(new URL("/api/conversations/" + id + "/exchanges", url), {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model: "ollama/m", exchangeId, message }), signal,
+    body: JSON.stringify({ model, exchangeId, message }), signal,
   });
 }
 
@@ -329,7 +334,7 @@ test("CLI leaves storage unopened, and competing or repeated exchange IDs never 
     assert.equal((await submit(url, "one", "exchange", "first")).status, 409);
     const transcript = await (await fetch(new URL("/api/conversations/one", url))).json();
     assert.deepEqual(transcript.exchanges, [
-      { id: "exchange", model: "ollama/m", user: "first", assistant: "partial", status: "completed" },
+      { id: "exchange", hasContext: true, model: "ollama/m", user: "first", assistant: "partial", status: "completed" },
     ]);
     assert.deepEqual(seen, ["private prompt", "first"]);
   } finally { gate.resolve(); }
@@ -454,7 +459,7 @@ test("fresh Chromium profiles resume isolated chats after the gateway changes po
   await fresh.fill("#message", "Continue");
   await fresh.click("#send");
   await done(fresh);
-  assert.deepEqual(requests.at(-1), { model: "local/second", temperature: 0.2, stream: true, messages: [
+  assert.deepEqual(requests.at(-1), { model: "local/second", max_tokens: 1024, temperature: 0.2, stream: true, messages: [
     { role: "user", content: "Older" }, { role: "assistant", content: "Answer to Older" },
     { role: "user", content: "Continue" },
   ] });
@@ -552,4 +557,234 @@ test("the sandbox maps temperature to each provider and rejects invalid values",
   for (const invalid of [{ temperature: 2.1 }, { temperature: -1 }, { temperature: "1" }]) {
     assert.equal((await post({ model: "ollama/m", messages, ...invalid })).status, 400);
   }
+});
+
+test("context configuration requires positive integer limits keyed by a model", () => {
+  assert.deepEqual(contextConfig({}), { contextDefault: 4096, contextLimits: {} });
+  assert.deepEqual(contextConfig({ CHAT_CONTEXT_DEFAULT: "512", CHAT_CONTEXT_LIMITS: '{"openai/m":1024}' }),
+    { contextDefault: 512, contextLimits: { "openai/m": 1024 } });
+  for (const value of ["", "-1", "1.5", "NaN"]) assert.throws(() => contextConfig({ CHAT_CONTEXT_DEFAULT: value }));
+  for (const value of ["{", "null", "[]", '{"m":1}', '{"openai/m":"512"}']) {
+    assert.throws(() => contextConfig({ CHAT_CONTEXT_LIMITS: value }));
+  }
+});
+
+const historyLabel = "Historical conversation summary:\n";
+for (const provider of ["ollama", "gemini", "openai"]) {
+  test(provider + " keeps recent pairs, reuses its summary after restart and preserves older dispatches", async t => {
+    const historyPath = await historyFile(t);
+    const prompt = (n: number) => String(n).repeat(120);
+    const reply = "r".repeat(110);
+    const pair = (n: number): Message[] => [{ role: "user", content: prompt(n) }, { role: "assistant", content: reply }];
+    const generations: Message[][] = [];
+    const summaries: Message[][] = [];
+    const handler: RequestListener = async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      const gemini = provider === "gemini";
+      const stream = gemini ? req.url!.includes("streamGenerateContent") : body.stream;
+      assert.equal(req.headers.authorization, provider === "openai" ? "Bearer openai-secret" : undefined);
+      assert.equal(req.headers["x-goog-api-key"], gemini ? "gemini-secret" : undefined);
+      const turns: Message[] = gemini ? body.contents.map((part: { role: string; parts: { text: string }[] }) => ({
+        role: part.role === "model" ? "assistant" : "user", content: part.parts[0].text,
+      })) : body.messages;
+      const limit = gemini ? body.generationConfig.maxOutputTokens : body.max_completion_tokens ?? body.max_tokens;
+      if (stream) {
+        assert.equal(limit, 256);
+        assert.equal(body.systemInstruction, undefined);
+        generations.push(turns);
+        res.end(gemini ? event(candidate(reply, "STOP")) : event({ choices: [{ delta: { content: reply } }] }) + "data: [DONE]\n\n");
+      } else {
+        assert.equal(limit, 128);
+        assert.match(gemini ? body.systemInstruction.parts[0].text : turns[0].content, /historical data/);
+        summaries.push(gemini ? turns : turns.slice(1));
+        const content = "checkpoint " + summaries.length;
+        res.end(JSON.stringify(gemini ? candidate(content, "STOP") : { choices: [{ message: { content }, finish_reason: "stop" }] }));
+      }
+    };
+    const settings = { historyPath, contextLimits: { [provider + "/m"]: provider === "ollama" ? 2048 : 1024 } };
+    const loaded = [{ name: "m:latest", context_length: 1024 }];
+    let gateway = await fixture(t, handler, settings, loaded);
+    const send = async (n: number) => {
+      const res = await submit(gateway.url, "saved", "e" + n, prompt(n), undefined, provider + "/m");
+      assert.match(await res.text(), /\[DONE\]/);
+    };
+    for (let n = 1; n <= 4; n++) await send(n);
+    assert.deepEqual(generations[2], [...pair(1), ...pair(2), pair(3)[0]]);
+    const summary = (n: number): Message => ({ role: "user", content: historyLabel + "checkpoint " + n });
+    assert.deepEqual(generations[3], [summary(1), ...pair(3), pair(4)[0]]);
+    const batch = (...ids: number[]) => ids.flatMap(id => [
+      { role: "user", content: "User:\n" + prompt(id) }, { role: "user", content: "Assistant:\n" + reply },
+    ]);
+    assert.deepEqual(summaries, [batch(1, 2)]);
+    await new Promise<void>(resolve => gateway.gateway.close(() => resolve()));
+    gateway = await fixture(t, handler, settings, loaded);
+    await send(5);
+    assert.deepEqual(generations[4], [summary(1), ...pair(3), ...pair(4), pair(5)[0]]);
+    await send(6);
+    assert.deepEqual(generations[5], [summary(2), ...pair(5), pair(6)[0]]);
+    assert.deepEqual(summaries[1], [{ role: "user", content: "Previous summary:\ncheckpoint 1" }, ...batch(3, 4)]);
+    const inspect = (chat: string) => fetch(new URL("/api/conversations/" + chat + "/exchanges/e4/context", gateway.url));
+    assert.deepEqual(await (await inspect("saved")).json(), { messages: generations[3] });
+    assert.equal((await inspect("other")).status, 404);
+    const url = new URL("/api/conversations/saved", gateway.url);
+    assert.equal((await (await fetch(url)).json()).exchanges.length, 6);
+    assert.equal((await fetch(url, { method: "DELETE" })).status, 204);
+    assert.equal((await inspect("saved")).status, 404);
+  });
+}
+
+test("a smaller Ollama cap splits a Unicode exchange and failed or canceled batches leave its checkpoint intact", async t => {
+  const entered = Promise.withResolvers<void>();
+  const canceled = Promise.withResolvers<void>();
+  const batches: Message[][] = [];
+  const generations: Message[][] = [];
+  const long = "💬".repeat(400);
+  let mode = "ok";
+  let batchCount = 0;
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    if (body.stream) {
+      generations.push(body.messages);
+      res.end(event({ choices: [{ delta: { content: long } }] }) + "data: [DONE]\n\n");
+      return;
+    }
+    assert.equal(body.model, "small");
+    assert.ok(body.messages.reduce((sum: number, m: Message) => sum + Buffer.byteLength(m.content) + 8, 0) <= 384);
+    batches.push(body.messages);
+    batchCount++;
+    if (batchCount === 2 && mode === "cancel") {
+      res.once("close", canceled.resolve);
+      entered.resolve();
+      return;
+    }
+    const content = mode === "oversized" ? "x".repeat(65) : mode === "empty" ? " " : "saved";
+    res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: mode === "truncated" ? "length" : "stop" }] }));
+  }, { contextLimits: { "ollama/small": 512 } }, [{ model: "small", context_length: 1024 }]);
+  await (await submit(url, "chat", "first", "start")).text();
+  const send = (id: string, signal?: AbortSignal) => submit(url, "chat", id, id, signal, "ollama/small");
+  assert.match(await (await send("switch")).text(), /\[DONE\]/);
+  assert.equal(batches.flat().filter(m => m.content.startsWith("Assistant")).map(m => m.content.split("\n")[1]).join(""), long);
+  assert.deepEqual(generations[1], [{ role: "user", content: historyLabel + "saved" }, { role: "user", content: "switch" }]);
+  for (mode of ["truncated", "empty", "oversized"]) {
+    assert.match(await (await send(mode)).text(), /"invalid_summary"/);
+  }
+  mode = "cancel";
+  batchCount = 0;
+  const controller = new AbortController();
+  const response = await send("stop", controller.signal);
+  await entered.promise;
+  assert.equal((await send("competing")).status, 409);
+  assert.equal((await send("stop")).status, 409);
+  controller.abort();
+  await canceled.promise;
+  await response.body?.cancel().catch(() => {});
+  const oversized = await submit(url, "chat", "huge", long, undefined, "ollama/small");
+  assert.match(await oversized.text(), /"message_too_large"/);
+  assert.equal(batchCount, 2);
+  assert.equal(generations.length, 2);
+  mode = "ok";
+  const before = batches.length;
+  assert.match(await (await send("retry")).text(), /\[DONE\]/);
+  assert.deepEqual(batches[before].slice(1, 3), [
+    { role: "user", content: "Previous summary:\nsaved" }, { role: "user", content: "User:\nswitch" },
+  ]);
+  assert.deepEqual(generations[2], [{ role: "user", content: historyLabel + "saved" }, { role: "user", content: "retry" }]);
+});
+
+test("Chromium shows compaction progress and the exact context of a superseded reply", { timeout: 15000 }, async t => {
+  const release = Promise.withResolvers<void>();
+  const prompts = Array.from({ length: 6 }, (_, i) => String(i + 1).repeat(120));
+  const reply = "r".repeat(110);
+  const dispatches: Message[][] = [];
+  let summaries = 0;
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    if (body.stream) {
+      dispatches.push(body.messages);
+      res.end(event({ choices: [{ delta: { content: reply } }] }) + "data: [DONE]\n\n");
+    } else {
+      ++summaries;
+      if (summaries === 1) await release.promise;
+      res.end(JSON.stringify({ choices: [{ message: { content: "summary " + summaries }, finish_reason: "stop" }] }));
+    }
+  }, { contextDefault: 1024, timeoutMs: 8000 });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  try {
+    for (const [i, prompt] of prompts.entries()) {
+      await page.fill("#message", prompt);
+      await page.click("#send");
+      if (i === 3) {
+        await page.locator("article.assistant").last().getByText("Summarizing earlier messages…").waitFor();
+        release.resolve();
+      }
+      await page.getByText("Reply complete", { exact: true }).waitFor();
+    }
+  } finally { release.resolve(); }
+  assert.equal(summaries, 2);
+  await page.reload();
+  await page.locator("article.user").last().getByText(prompts[5]).waitFor();
+  assert.deepEqual(await page.locator("article.user p").allTextContents(), prompts);
+  assert.deepEqual(await page.locator("article.assistant > p").allTextContents(), prompts.map(() => reply));
+  const fourth = page.locator("article.assistant").nth(3);
+  await fourth.getByText("View context sent").click();
+  await fourth.locator("details p").first().waitFor();
+  assert.deepEqual(await fourth.locator("details p").allTextContents(), dispatches[3].map(m => m.role + "\n" + m.content));
+});
+
+test("a timed-out summary leaves the full transcript available and no dispatch record", async t => {
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (JSON.parse(Buffer.concat(chunks).toString()).stream) {
+      res.end(event({ choices: [{ delta: { content: "answer".repeat(200) } }] }) + "data: [DONE]\n\n");
+    }
+  }, { timeoutMs: 150, contextDefault: 1024 });
+  await (await submit(url, "saved", "one", "hello")).text();
+  const response = await (await submit(url, "saved", "two", "continue")).text();
+  assert.match(response, /"summarizing"/);
+  assert.match(response, /"timeout"/);
+  assert.doesNotMatch(response, /\[DONE\]/);
+  const chat = await (await fetch(new URL("/api/conversations/saved", url))).json();
+  assert.equal(chat.exchanges[0].assistant, "answer".repeat(200));
+  assert.equal(chat.exchanges[1].status, "failed");
+  assert.equal((await fetch(new URL("/api/conversations/saved/exchanges/two/context", url))).status, 404);
+});
+
+test("existing chats retain their turns and identify replies without dispatch records", async t => {
+  const historyPath = await historyFile(t);
+  const db = new DatabaseSync(historyPath);
+  db.exec(`CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, model TEXT, activity INTEGER);
+    CREATE TABLE exchanges (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, conversation TEXT, model TEXT,
+      user TEXT, assistant TEXT DEFAULT '', status TEXT DEFAULT 'active');
+    INSERT INTO conversations VALUES ('old', 'Legacy chat', 'ollama/m', 1);
+    INSERT INTO exchanges VALUES (1, 'before', 'old', 'ollama/m', 'first', 'legacy reply', 'completed');`);
+  db.close();
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()).messages, [
+      { role: "user", content: "first" }, { role: "assistant", content: "legacy reply" }, { role: "user", content: "continue" },
+    ]);
+    res.end("data: [DONE]\n\n");
+  }, { historyPath });
+  const chat = new URL("/api/conversations/old", url);
+  assert.equal((await (await fetch(chat)).json()).exchanges[0].hasContext, false);
+  assert.equal((await fetch(chat.href + "/exchanges/before/context")).status, 404);
+  assert.match(await (await submit(url, "old", "after", "continue")).text(), /\[DONE\]/);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  await page.getByRole("button", { name: "Legacy chat" }).click();
+  await page.locator("article.assistant").first().getByText("Context unavailable").waitFor();
+  assert.equal(await page.getByText("View context sent").count(), 1);
 });

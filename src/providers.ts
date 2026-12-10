@@ -3,8 +3,30 @@ import type { ChatRequest, Message } from "./protocol.ts";
 
 export type Config = {
   openaiUrl: string; geminiUrl: string; ollamaUrl: string;
+  contextDefault?: number; contextLimits?: Record<string, number>;
   historyPath?: string; openaiKey?: string; geminiKey?: string; timeoutMs: number;
 };
+
+export async function contextWindow(chat: ChatRequest, config: Config, signal: AbortSignal) {
+  const cap = config.contextLimits?.[chat.provider + "/" + chat.id];
+  const fallback = cap ?? config.contextDefault ?? 4096;
+  if (chat.provider !== "ollama") return fallback;
+  try {
+    const url = config.ollamaUrl.replace(/\/v1$/, "") + "/api/ps";
+    const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]), redirect: "error" });
+    if (response.ok) {
+      const { models } = await response.json();
+      const loaded = Array.isArray(models) && models.find(({ name, model }) =>
+        [name, model].some(id => id === chat.id || id === chat.id + ":latest"));
+      if (Number.isSafeInteger(loaded?.context_length) && loaded.context_length > 0) {
+        return Math.min(loaded.context_length, cap ?? Infinity);
+      }
+    } else await response.body?.cancel();
+  } catch {
+    signal.throwIfAborted();
+  }
+  return fallback;
+}
 
 export function geminiBody(messages: Message[]) {
   const instructions = [];
@@ -21,28 +43,34 @@ export function geminiBody(messages: Message[]) {
   return { contents, ...(instructions.length > 0 && { systemInstruction: { parts: instructions } }) };
 }
 
-export async function callProvider(chat: ChatRequest, config: Config, signal: AbortSignal) {
-  let url: string;
-  let body: unknown;
+export function providerHeaders(chat: ChatRequest, config: Config) {
   const headers = new Headers({ "Content-Type": "application/json" });
   const missingKey = (name: string) => new GatewayError(503, "missing_credentials", name + " is unset.");
-  const { temperature } = chat.sampling;
   if (chat.provider === "gemini") {
     if (!config.geminiKey) throw missingKey("GEMINI_API_KEY");
     headers.set("x-goog-api-key", config.geminiKey);
+  } else if (chat.provider === "openai") {
+    if (!config.openaiKey) throw missingKey("OPENAI_API_KEY");
+    headers.set("Authorization", "Bearer " + config.openaiKey);
+  }
+  return headers;
+}
+
+export async function callProvider(chat: ChatRequest, config: Config, signal: AbortSignal, headers = providerHeaders(chat, config), outputLimit?: number) {
+  let url: string;
+  let body: unknown;
+  const { temperature } = chat.sampling;
+  if (chat.provider === "gemini") {
     const method = chat.stream ? "streamGenerateContent?alt=sse" : "generateContent";
     url = config.geminiUrl + "/models/" + encodeURIComponent(chat.id) + ":" + method;
-    body = { ...geminiBody(chat.messages), ...(temperature !== undefined && {
-      generationConfig: { temperature },
+    body = { ...geminiBody(chat.messages), ...((temperature !== undefined || outputLimit !== undefined) && {
+      generationConfig: { temperature, maxOutputTokens: outputLimit },
     }) };
   } else {
     const openai = chat.provider === "openai";
-    if (openai) {
-      if (!config.openaiKey) throw missingKey("OPENAI_API_KEY");
-      headers.set("Authorization", "Bearer " + config.openaiKey);
-    }
     url = (openai ? config.openaiUrl : config.ollamaUrl) + "/chat/completions";
-    body = { model: chat.id, messages: chat.messages, stream: chat.stream, temperature };
+    body = { model: chat.id, messages: chat.messages, stream: chat.stream, temperature,
+      ...(openai ? { max_completion_tokens: outputLimit } : { max_tokens: outputLimit }) };
   }
   const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
   if (response.status === 429) throw new GatewayError(429, "rate_limited", "Provider quota or rate limit reached.");

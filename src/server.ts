@@ -3,7 +3,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { GatewayError, historyExchange, historyId, invalid, parseModel, parseSampling, parseRequest, record } from "./protocol.ts";
-import { callProvider, completion, streamChoices } from "./providers.ts";
+import type { ChatRequest } from "./protocol.ts";
+import { callProvider, completion, contextWindow, providerHeaders, streamChoices } from "./providers.ts";
 import type { Config } from "./providers.ts";
 import { History } from "./history.ts";
 
@@ -46,7 +47,7 @@ export function createGateway(config: Config, log = console.info) {
       }
       return;
     }
-    const route = /^\/api\/conversations(?:\/([^/]+)(\/exchanges)?)?$/.exec(req.url ?? "");
+    const route = /^\/api\/conversations(?:\/([^/]+)(?:(\/exchanges)(?:\/([^/]+)\/context)?)?)?$/.exec(req.url ?? "");
     if (!route && (req.url !== "/v1/chat/completions" || req.method !== "POST")) {
       json(res, 404, { error: { code: "not_found", message: "Use POST /v1/chat/completions." } });
       return;
@@ -68,13 +69,18 @@ export function createGateway(config: Config, log = console.info) {
       }
     });
     try {
-      let chat;
+      let chat: ChatRequest;
+      let conversation;
       if (route) {
         if (req.headers.origin && req.headers.origin !== "http://" + req.headers.host) {
           throw new GatewayError(403, "origin_denied", "Use the gateway origin.");
         }
         const id = route[1] && historyId(route[1]);
         res.setHeader("Cache-Control", "no-store");
+        if (id && route[3]) {
+          if (req.method !== "GET") throw new GatewayError(405, "method_not_allowed", "Use GET to inspect reply context.");
+          return json(res, 200, history.context(id, historyId(route[3])));
+        }
         if (req.method === "GET" && !route[2]) {
           return json(res, 200, id ? history.read(id) : history.list());
         }
@@ -96,7 +102,8 @@ export function createGateway(config: Config, log = console.info) {
         }
         const submission = historyExchange(input);
         chat = submission.chat;
-        chat.messages = history.begin(id, submission.exchangeId, chat);
+        conversation = id;
+        history.begin(id, submission.exchangeId, chat);
         exchange = submission.exchangeId;
         res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
         res.write(": saved\n\n");
@@ -106,7 +113,23 @@ export function createGateway(config: Config, log = console.info) {
       provider = chat.provider;
       model = chat.id;
       timer = setTimeout(() => { timedOut = true; upstream.abort(); }, config.timeoutMs);
-      const response = await callProvider(chat, config, upstream.signal);
+      const headers = providerHeaders(chat, config);
+      let outputLimit;
+      if (conversation && exchange) {
+        const window = await contextWindow(chat, config, upstream.signal);
+        outputLimit = window - Math.floor(window * 0.75);
+        chat.messages = await history.prepare(conversation, exchange, chat.messages[0], window, upstream.signal,
+          () => res.write('data: {"status":"summarizing"}\n\n'),
+          async (messages, limit) => {
+            const request = { ...chat, messages, sampling: {}, stream: false };
+            const result = await callProvider(request, config, upstream.signal, headers, limit);
+            const choice = completion(request, await result.json());
+            if (choice.finish_reason !== "stop") throw new GatewayError(502, "invalid_summary", "The model did not finish the summary. Retry or choose a larger model.");
+            return choice.message.content;
+          });
+        res.write('data: {"status":"dispatching"}\n\n');
+      }
+      const response = await callProvider(chat, config, upstream.signal, headers, outputLimit);
       if (chat.stream) {
         for await (const choice of streamChoices(chat, response)) {
           if (!res.headersSent) res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
