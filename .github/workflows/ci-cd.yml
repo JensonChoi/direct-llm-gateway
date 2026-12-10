@@ -13,7 +13,8 @@ permissions:
 jobs:
   verify:
     name: Test and type-check
-    runs-on: ubuntu-latest
+    # Keep Playwright's system dependencies on a stable Ubuntu runner image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Check out code
