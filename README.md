@@ -48,6 +48,12 @@ Start with request validation and SSE decoding in `src/protocol.ts`. Follow the 
 
 Run `npm test` for offline HTTP tests against loopback mock providers, and `npm run typecheck` for the strict TypeScript check. The streaming test makes the mock wait until the client reads its first event before sending the second.
 
+## CI and releases
+
+GitHub Actions installs the locked dependencies, type-checks, and runs the offline tests on Node.js 24 for branch pushes and pull requests into `main`.
+
+To publish a source release, push a version tag such as `v0.1.0` on a commit in `main`. After the checks pass, the workflow creates a GitHub release with generated notes and downloadable source archives.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
