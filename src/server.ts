@@ -1,9 +1,16 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { GatewayError, invalid, parseRequest } from "./protocol.ts";
 import { callProvider, completion, streamChoices } from "./providers.ts";
 import type { Config } from "./providers.ts";
+
+const assets = new Map([
+  ["/", ["index.html", "text/html"]],
+  ["/chat.css", ["chat.css", "text/css"]],
+  ["/chat.js", ["chat.js", "text/javascript"]],
+]);
 
 async function readJson(req: IncomingMessage) {
   const buffers: Buffer[] = [];
@@ -24,6 +31,17 @@ function json(res: ServerResponse, status: number, value: unknown) {
 
 export function createGateway(config: Config, log = console.info) {
   return createServer(async (req, res) => {
+    const asset = req.method === "GET" && assets.get(req.url ?? "");
+    if (asset) {
+      try {
+        const body = await readFile(new URL("../public/" + asset[0], import.meta.url));
+        res.writeHead(200, { "Content-Type": asset[1] + "; charset=utf-8" });
+        res.end(body);
+      } catch {
+        json(res, 500, { error: { code: "asset_failure", message: "Unable to load the chat interface." } });
+      }
+      return;
+    }
     if (req.url !== "/v1/chat/completions" || req.method !== "POST") {
       json(res, 404, { error: { code: "not_found", message: "Use POST /v1/chat/completions." } });
       return;

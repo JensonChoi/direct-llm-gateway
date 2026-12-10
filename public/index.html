@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Direct · Local chat</title>
+  <link rel="stylesheet" href="/chat.css">
+  <script type="module" src="/chat.js"></script>
+</head>
+<body>
+  <header><div class="brand"><span class="mark" aria-hidden="true">↗</span> Direct</div><span class="host">Local LLM gateway</span></header>
+  <main>
+    <aside>
+      <h2>Connection</h2>
+      <label for="provider">Provider</label>
+      <select id="provider"><option>Ollama</option><option>OpenAI</option><option>Gemini</option></select>
+      <label for="model">Model ID</label>
+      <input id="model" value="gemma4:12b" autocomplete="off" spellcheck="false" aria-describedby="hint">
+      <p id="hint">Find installed models with <code>ollama list</code>.</p>
+    </aside>
+    <section class="workspace" aria-labelledby="title">
+      <div class="heading"><h1 id="title">Conversation</h1><button id="reset">+ New chat</button></div>
+      <div id="transcript" aria-label="Conversation transcript" tabindex="0">
+        <div id="empty"><span class="glyph" aria-hidden="true">↗</span><h2>Start a conversation</h2><p>Send a message to your selected model.</p></div>
+      </div>
+      <form>
+        <label class="sr" for="message">Message</label>
+        <textarea id="message" rows="2" placeholder="Write a message…"></textarea>
+        <div class="actions"><small>Ctrl / ⌘ + Enter to send</small><button type="button" id="stop" hidden>Stop</button><button id="send" disabled>Send ↗</button></div>
+      </form>
+      <span class="sr" role="status" id="status"></span>
+    </section>
+  </main>
+</body>
+</html>

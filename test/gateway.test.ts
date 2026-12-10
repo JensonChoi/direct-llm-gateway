@@ -1,3 +1,4 @@
+import { chromium } from "playwright";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -38,7 +39,7 @@ async function fixture(t: TestContext, handler: RequestListener, overrides: Part
   function post(body: unknown, signal?: AbortSignal) {
     return fetch(url, { method: "POST", body: JSON.stringify(body), signal, headers: { "Content-Type": "application/json" } });
   }
-  return { logs, post, chat: (model: string, stream = false, signal?: AbortSignal) => post({ model, messages, stream }, signal) };
+  return { url, logs, post, chat: (model: string, stream = false, signal?: AbortSignal) => post({ model, messages, stream }, signal) };
 }
 
 for (const provider of ["openai", "ollama"]) {
@@ -204,4 +205,75 @@ test("a broken upstream socket leaves the client with a partial stream", async t
     assert.equal((await reader.read()).done, true);
     assert.equal(JSON.parse(logs[0]).outcome, "upstream_failure");
   } finally { readFirst.resolve(); }
+});
+
+test("browser streams incrementally, recovers from failures and sends only completed history", { timeout: 30000 }, async t => {
+  const release = Promise.withResolvers<void>();
+  const cancelled = Promise.withResolvers<void>();
+  const requests: { model: string; messages: { role: string; content: string }[]; stream: boolean }[] = [];
+  const delta = (content: string) => event({ choices: [{ delta: { content } }] });
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    requests.push(body);
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(delta("First"));
+    switch (body.messages.at(-1).content) {
+      case "Start":
+        await release.promise;
+        break;
+      case "Break":
+        res.end();
+        return;
+      case "Stop":
+        res.once("close", () => cancelled.resolve());
+        return;
+      case "Reset":
+        return;
+    }
+    res.end(delta(" fragment") + "data: [DONE]\n\n");
+  }, { openaiKey: undefined, geminiKey: undefined, timeoutMs: 12000 });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.goto(new URL("/", url).href);
+  const send = async (content: string) => {
+    await page.getByLabel("Message", { exact: true }).fill(content);
+    await page.getByRole("button", { name: "Send" }).click();
+  };
+  const done = () => page.getByText("Reply complete", { exact: true }).waitFor();
+  await page.selectOption("#provider", "OpenAI");
+  await send("Start");
+  await page.locator("article").getByText(/OPENAI_API_KEY is unset/).waitFor();
+  await page.selectOption("#provider", "Ollama");
+  await page.fill("#model", "example:4b");
+  await send("Start");
+  await page.getByText("First", { exact: true }).waitFor();
+  release.resolve();
+  await done();
+  for (const prompt of ["Break", "Stop"]) {
+    await send(prompt);
+    await page.getByText("First", { exact: true }).last().waitFor();
+    if (prompt === "Stop") {
+      await page.getByRole("button", { name: "Stop" }).click();
+      await cancelled.promise;
+      await page.getByText("Stopped", { exact: true }).first().waitFor();
+    } else {
+      await page.getByText(/Incomplete reply/).first().waitFor();
+    }
+  }
+  await send("Follow up");
+  await done();
+  assert.deepEqual(requests.at(-1), { model: "example:4b", stream: true, messages: [
+    { role: "user", content: "Start" }, { role: "assistant", content: "First fragment" },
+    { role: "user", content: "Follow up" },
+  ] });
+  await send("Reset");
+  await page.locator("article.assistant").last().getByText("First", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "New chat" }).click();
+  await send("Fresh");
+  await done();
+  assert.equal(await page.locator("article").count(), 2);
+  assert.deepEqual(requests.at(-1)?.messages, [{ role: "user", content: "Fresh" }]);
 });
