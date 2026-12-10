@@ -12,6 +12,8 @@ Use Node.js 24 or newer and npm. For a cloud route, copy `.env.example` to `.env
 npm ci && npm start
 ```
 
+Open the printed URL (default `http://127.0.0.1:3000/`) for the chat interface. Run `ollama list`, select Ollama in the browser, enter an installed model ID, and send a message. Replies appear as they arrive. Use Stop to interrupt a reply or New chat to clear the conversation. Reloading the page also clears it.
+
 ## Try a request
 
 **Ollama, streaming.** Run `ollama list` and substitute an installed model if needed. The default upstream is `http://localhost:11434/v1`. Override it with `OLLAMA_BASE_URL`.
@@ -46,7 +48,7 @@ Ordinary responses contain `choices[0].message.content`. With `stream: true`, re
 
 Start with request validation and SSE decoding in `src/protocol.ts`. Follow the selected route into `src/providers.ts` to see provider-specific authentication, Gemini message translation, and finish reasons. The HTTP handler in `src/server.ts` connects client disconnects and the two-minute request timeout to upstream cancellation.
 
-Run `npm test` for offline HTTP tests against loopback mock providers, and `npm run typecheck` for the strict TypeScript check. The streaming test makes the mock wait until the client reads its first event before sending the second.
+Install the browser test runtime once with `npx playwright install chromium`. Run `npm test` for offline HTTP tests against loopback mock providers, and `npm run typecheck` for the strict TypeScript check. The streaming test makes the mock wait until the client reads its first event before sending the second.
 
 ## CI and releases
 
