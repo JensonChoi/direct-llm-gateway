@@ -307,6 +307,27 @@ function submit(url: string, id: string, exchangeId: string, message: string, si
   });
 }
 
+test("saved Ollama Qwen 3.5 replies request visible output with thinking disabled", async t => {
+  const { url, chat } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    if (!body.stream) {
+      assert.equal(body.reasoning_effort, undefined);
+      return res.end(JSON.stringify(answer));
+    }
+    assert.equal(body.reasoning_effort, "none");
+    assert.equal(body.max_tokens, 3072);
+    res.end(event({ choices: [{ delta: { content: "A haiku" } }] }) + "data: [DONE]\n\n");
+  });
+  for (const size of ["4b", "9b"]) {
+    const model = "ollama/qwen3.5:" + size;
+    const reply = await submit(url, size, size, "Write me a haiku", undefined, model);
+    assert.match(await reply.text(), /"content":"A haiku"/);
+    assert.deepEqual(await (await chat(model)).json(), answer);
+  }
+});
+
 test("CLI leaves storage unopened, and competing or repeated exchange IDs never dispatch twice", async t => {
   const gate = Promise.withResolvers<void>();
   const seen: string[] = [];

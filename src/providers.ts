@@ -78,6 +78,7 @@ export async function callProvider(chat: ChatRequest, config: Config, signal: Ab
     const openai = chat.provider === "openai";
     url = (openai ? config.openaiUrl : config.ollamaUrl) + "/chat/completions";
     body = { model: chat.id, messages: chat.messages, stream: chat.stream, temperature,
+      ...(!openai && outputLimit !== undefined && /^qwen3\.5(?::|$)/i.test(chat.id) && { reasoning_effort: "none" }),
       ...(openai ? { max_completion_tokens: outputLimit } : { max_tokens: outputLimit }) };
   }
   const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });

@@ -30,6 +30,8 @@ The gateway keeps the full transcript in SQLite. When a request would exceed the
 
 Set `CHAT_CONTEXT_LIMITS` in `.env` to a JSON object of provider-prefixed model IDs and positive integer context windows, for example `CHAT_CONTEXT_LIMITS='{"ollama/llama3.2":8192,"openai/gpt-5.4-mini":32768}'`. Choose values that fit your deployment. `CHAT_CONTEXT_DEFAULT` supplies the fallback (4,096 tokens). The gateway estimates one token per UTF-8 byte plus eight per message and reserves 75% of the window for the reply. A 4,096-token window allows 1,024 estimated input tokens and up to 3,072 output tokens. A switch of model recalculates the budget on the next send. If a message alone is too large, shorten it or select a larger window.
 
+For saved chats using Ollama’s `qwen3.5` models, the gateway requests `reasoning_effort: "none"` so the model can start its visible answer immediately.
+
 For Ollama, the gateway queries the running model’s allocated context and applies any smaller per-model cap. For an unloaded model or an unavailable lookup, set its entry to the allocation you configured in Ollama’s settings or with `OLLAMA_CONTEXT_LENGTH` when starting Ollama. Check the loaded allocation with `ollama ps`. The gateway setting controls its request budget and does not allocate Ollama memory. [Ollama context length](https://docs.ollama.com/context-length)
 
 ## Try a request
