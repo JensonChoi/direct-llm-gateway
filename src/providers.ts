@@ -13,8 +13,9 @@ export type ContextWindow = {
 
 export async function contextWindow(chat: ChatRequest, config: Config, signal: AbortSignal): Promise<ContextWindow> {
   const cap = config.contextLimits?.[chat.provider + "/" + chat.id];
+  const defaultWindow = config.contextDefault ?? (chat.provider === "ollama" ? 4096 : 16384);
   const fallback: ContextWindow = cap === undefined
-    ? { effectiveWindow: config.contextDefault ?? 4096, source: "default" }
+    ? { effectiveWindow: defaultWindow, source: "default" }
     : { effectiveWindow: cap, source: "per-model" };
   if (chat.provider !== "ollama") return fallback;
   try {

@@ -581,12 +581,36 @@ test("the sandbox maps temperature to each provider and rejects invalid values",
 });
 
 test("context configuration requires positive integer limits keyed by a model", () => {
-  assert.deepEqual(contextConfig({}), { contextDefault: 4096, contextLimits: {} });
+  assert.deepEqual(contextConfig({}), { contextDefault: undefined, contextLimits: {} });
   assert.deepEqual(contextConfig({ CHAT_CONTEXT_DEFAULT: "512", CHAT_CONTEXT_LIMITS: '{"openai/m":1024}' }),
     { contextDefault: 512, contextLimits: { "openai/m": 1024 } });
   for (const value of ["", "-1", "1.5", "NaN"]) assert.throws(() => contextConfig({ CHAT_CONTEXT_DEFAULT: value }));
   for (const value of ["{", "null", "[]", '{"m":1}', '{"openai/m":"512"}']) {
     assert.throws(() => contextConfig({ CHAT_CONTEXT_LIMITS: value }));
+  }
+});
+
+test("saved OpenAI and Gemini replies use the 16,384-token fallback", async t => {
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    if (req.url!.startsWith("/gemini/")) {
+      assert.equal(body.generationConfig.maxOutputTokens, 12288);
+      res.end(event(candidate("reply", "STOP")));
+    } else {
+      assert.equal(body.max_completion_tokens, 12288);
+      res.end(event({ choices: [{ delta: { content: "reply" } }] }) + "data: [DONE]\n\n");
+    }
+  }, contextConfig({}));
+  for (const provider of ["openai", "gemini"]) {
+    const response = await submit(url, provider, provider + "-first", "hello", undefined, provider + "/m");
+    assert.match(await response.text(), /\[DONE\]/);
+    const context = await fetch(new URL("/api/conversations/" + provider + "/exchanges/" + provider + "-first/context", url));
+    assert.deepEqual((await context.json()).budget, {
+      effectiveWindow: 16384, source: "default", inputBudget: 4096, replyAllowance: 12288,
+      estimatedBefore: 13, estimatedAfter: 13, summary: "none",
+    });
   }
 });
 

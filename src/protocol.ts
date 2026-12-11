@@ -107,7 +107,9 @@ export function contextConfig(env: NodeJS.ProcessEnv) {
     }
     return value;
   }
-  const contextDefault = limit(Number(env.CHAT_CONTEXT_DEFAULT ?? 4096), "CHAT_CONTEXT_DEFAULT");
+  const contextDefault = env.CHAT_CONTEXT_DEFAULT === undefined
+    ? undefined
+    : limit(Number(env.CHAT_CONTEXT_DEFAULT), "CHAT_CONTEXT_DEFAULT");
   const parsed = JSON.parse(env.CHAT_CONTEXT_LIMITS ?? "{}");
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("CHAT_CONTEXT_LIMITS must be a JSON object keyed by provider/model.");
