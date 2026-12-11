@@ -34,9 +34,16 @@ The browser stores the selected conversation ID in local storage. Transcripts an
 | `GET /api/conversations/{id}` | Read model settings and exchanges in transcript order. |
 | `PATCH /api/conversations/{id}` | Save the provider-prefixed model and optional temperature. |
 | `POST /api/conversations/{id}/exchanges` | Submit a message, model, stable exchange ID, and optional temperature. The first send creates the chat. |
+| `GET /api/conversations/{id}/exchanges/{exchange}/context` | Return the ordered messages recorded for this reply. Missing or unrecorded contexts return HTTP 404. |
 | `DELETE /api/conversations/{id}` | Delete the chat and its exchanges in one transaction. Retain its ID to prevent a stale tab from recreating it. |
 
-On submission, the gateway starts a transaction, reads the selected chat’s completed exchanges, and records the new user message and model. A duplicate exchange ID or a second send while a reply is active returns HTTP 409. The gateway commits before acknowledging the send with the SSE comment `: saved`. It then calls the provider with the completed history followed by the new message.
+On submission, the gateway starts a transaction, reserves the active exchange, and records the new user message and model. A duplicate exchange ID or a second send while a reply is active returns HTTP 409. The gateway commits before acknowledging the send with the SSE comment `: saved`. Before dispatch it loads the latest versioned summary and completed exchanges beyond its sequence boundary. Earlier databases acquire the summary and context tables on open.
+
+For each saved send, the model’s configured window or the 4,096-token fallback determines the budget. For Ollama the gateway checks `GET /api/ps` for the loaded model’s `context_length`, limited by any explicit per-model cap. Each message costs its UTF-8 byte length plus eight framing tokens in the local estimate. Up to 75% of the window goes to input and the remainder caps every saved reply, including short chats.
+
+If the messages overflow, the gateway emits a summarizing status event and targets 75% of the input budget. It retains a suffix of whole exchanges and folds the older prefix and prior summary into a replacement. The summarizer receives a separate system instruction and labeled historical data. Each non-streaming batch budgets its instruction, prior output, labeled source chunks and reply. Oversized sources split on UTF-8 character boundaries. The provider enforces an output limit in tokens. The prompt also requests a compact UTF-8 byte target. A normally finished, nonblank summary may exceed that target if its full text fits the next batch or final generation request, including message framing. All batches and generation share the original deadline and disconnect signal.
+
+The gateway commits a successful replacement and its covered sequence together with the dispatch record in one short transaction. Partial batches stay in memory. Each record refers to a summary version and an ordered list of verbatim source exchange IDs. Inspection reconstructs the request from these references and the submitted user message. The summary is a labeled user-role message, including on Gemini. Deleting the conversation removes its summaries and dispatch records. Direct completions bypass this workflow.
 
 The gateway persists each text delta before forwarding it and marks the exchange complete before emitting `[DONE]`. A disconnect stops the exchange. A provider failure leaves a partial reply marked interrupted, or marks the exchange failed if no text arrived. Errors after acknowledgement reach a connected browser as an SSE error payload. When the database next opens, recovery marks any remaining active exchanges interrupted.
 
@@ -44,7 +51,7 @@ The gateway persists each text delta before forwarding it and marks the exchange
 
 The server matches the HTTP method and URL exactly, then reads up to 1 MiB before parsing JSON. [protocol.ts](../src/protocol.ts) splits the model at the first slash and validates the provider and nonblank model ID. It requires a nonempty message array, a supported role (`system`, `user`, or `assistant`), and string content for each turn. For direct completions, the optional boolean `stream` defaults to false. Both completion paths accept a finite temperature from 0 through 2. The adapter sends it as `temperature` to OpenAI and Ollama and as `generationConfig.temperature` to Gemini. Omitting it uses the model default.
 
-[providers.ts](../src/providers.ts) constructs fresh headers for each outbound POST and rejects redirects. Only the selected cloud route requires its key.
+[providers.ts](../src/providers.ts) constructs credentials scoped to the selected model route and rejects redirects. Only the selected cloud route requires its key.
 
 | Prefix | Upstream destination | Authentication | Request mapping |
 | --- | --- | --- | --- |

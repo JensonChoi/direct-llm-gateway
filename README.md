@@ -24,6 +24,14 @@ To permanently remove a saved conversation and its messages, open it, choose **D
 
 Reload to resume the last chat selected in that browser. To resume from a fresh browser profile or after restarting on another port, open the gateway URL and choose a title in the sidebar. On narrow screens, open **Chat history** first. The SQLite file holds the shared transcripts and per-chat model settings. Each browser origin remembers its own selection.
 
+### Context limits for saved chats
+
+The gateway keeps the full transcript in SQLite. When a request would exceed the selected model’s input budget, the browser shows **Summarizing earlier messages…** while that same model summarizes the oldest completed exchanges. The next reply uses the saved summary, recent pairs in their original wording, and your new message. Expand **View context sent** under a reply to inspect those messages, including after a restart or another compaction. Replies saved before this feature show context as unavailable.
+
+Set `CHAT_CONTEXT_LIMITS` in `.env` to a JSON object of provider-prefixed model IDs and positive integer context windows, for example `CHAT_CONTEXT_LIMITS='{"ollama/llama3.2":8192,"openai/gpt-5.4-mini":32768}'`. Choose values that fit your deployment. `CHAT_CONTEXT_DEFAULT` supplies the fallback (4,096 tokens). The gateway estimates one token per UTF-8 byte plus eight per message and reserves 25% of the window for the reply. A switch of model recalculates the budget on the next send. If a message alone is too large, shorten it or select a larger window.
+
+For Ollama, the gateway queries the running model’s allocated context and applies any smaller per-model cap. For an unloaded model or an unavailable lookup, set its entry to the allocation you configured in Ollama’s settings or with `OLLAMA_CONTEXT_LENGTH` when starting Ollama. Check the loaded allocation with `ollama ps`. The gateway setting controls its request budget and does not allocate Ollama memory. [Ollama context length](https://docs.ollama.com/context-length)
+
 ## Try a request
 
 **Ollama, streaming.** Run `ollama list` and substitute an installed model if needed. The default upstream is `http://localhost:11434/v1`. Override it with `OLLAMA_BASE_URL`.

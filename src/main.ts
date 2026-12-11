@@ -1,7 +1,9 @@
 import { createGateway } from "./server.ts";
+import { contextConfig } from "./protocol.ts";
 
 const port = Number(process.env.PORT || 3000);
 const server = createGateway({
+  ...contextConfig(process.env),
   openaiUrl: "https://api.openai.com/v1",
   geminiUrl: "https://generativelanguage.googleapis.com/v1beta",
   ollamaUrl: (process.env.OLLAMA_BASE_URL || "http://localhost:11434/v1").replace(/\/+$/, ""),
