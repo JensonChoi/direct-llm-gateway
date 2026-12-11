@@ -65,3 +65,6 @@ textarea { width: 100%; resize: vertical; max-height: 25vh; padding: 5px; border
 article details { margin-top: 8px; font-size: 13px; }
 article summary { cursor: pointer; color: #365c48; }
 article details p { border-left: 2px solid #cbd4c9; padding-left: 10px; margin-top: 8px; }
+article details dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; }
+article details dt { font-weight: 600; }
+article details dd { margin: 0; }

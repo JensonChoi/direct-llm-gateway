@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { GatewayError, parseSampling } from "./protocol.ts";
 import type { ChatRequest, Message, Sampling } from "./protocol.ts";
+import type { ContextWindow } from "./providers.ts";
 
 const missing = () => new GatewayError(404, "not_found", "Conversation was not found.");
 
@@ -109,7 +110,7 @@ export class History {
             CREATE INDEX IF NOT EXISTS checkpoints ON summaries(conversation, version);
             CREATE TABLE IF NOT EXISTS contexts (
               exchange TEXT PRIMARY KEY REFERENCES exchanges(id) ON DELETE CASCADE,
-              version INTEGER REFERENCES summaries(version), sources TEXT NOT NULL
+              version INTEGER REFERENCES summaries(version), sources TEXT NOT NULL, budget TEXT
             );
             CREATE INDEX IF NOT EXISTS transcript ON exchanges(conversation, seq);
             CREATE UNIQUE INDEX IF NOT EXISTS active_exchange ON exchanges(conversation) WHERE status = 'active';
@@ -122,6 +123,9 @@ export class History {
           `);
           if (!db.prepare("PRAGMA table_info(conversations)").all().some(column => column.name === "sampling")) {
             db.exec("ALTER TABLE conversations ADD COLUMN sampling TEXT NOT NULL DEFAULT '{}'");
+          }
+          if (!db.prepare("PRAGMA table_info(contexts)").all().some(column => column.name === "budget")) {
+            db.exec("ALTER TABLE contexts ADD COLUMN budget TEXT");
           }
           this.db = db;
         } catch (error) {
@@ -203,9 +207,9 @@ export class History {
     });
   }
 
-  async prepare(id: string, exchange: string, user: Message, window: number, signal: AbortSignal,
+  async prepare(id: string, exchange: string, user: Message, window: ContextWindow, signal: AbortSignal,
     onSummarizing: () => void, summarize: (messages: Message[], maxTokens: number) => Promise<string>) {
-    const budget = Math.floor(window * 0.75);
+    const budget = Math.floor(window.effectiveWindow * 0.75);
     if (cost(user.content) > budget) {
       throw new GatewayError(422, "message_too_large", "Your message exceeds this model's input budget. Shorten it or choose a larger context window.");
     }
@@ -220,11 +224,13 @@ export class History {
     const pairCost = (row: Exchange) => cost(row.user) + cost(row.assistant);
     const userCost = cost(user.content);
     const total = rows.reduce((n, row) => n + pairCost(row), userCost + (content ? cost(summaryPrefix + content) : 0));
+    let summary = prior ? "reused" : "none";
     if (total > budget) {
+      summary = "generated";
       onSummarizing();
       const target = Math.floor(budget * 0.75);
       const afterUser = userCost + cost(summaryPrefix);
-      const maxTokens = Math.min(1024, Math.floor(window / 8));
+      const maxTokens = Math.min(1024, Math.floor(window.effectiveWindow / 8));
       const targetBytes = Math.min(maxTokens, budget - afterUser);
       if (targetBytes < 1) throw noRoom();
       let retained = afterUser;
@@ -237,7 +243,10 @@ export class History {
     }
     const recent = rows.slice(covered);
     const messages = messagesFor(content, recent, user);
-    if (messages.reduce((n, m) => n + cost(m.content), 0) > budget) throw noRoom();
+    const estimatedAfter = messages.reduce((n, m) => n + cost(m.content), 0);
+    if (estimatedAfter > budget) throw noRoom();
+    const replyAllowance = window.effectiveWindow - budget;
+    const decision = { ...window, inputBudget: budget, replyAllowance, estimatedBefore: total, estimatedAfter, summary };
     signal.throwIfAborted();
     this.access(db => {
       db.exec("BEGIN IMMEDIATE");
@@ -247,24 +256,28 @@ export class History {
           const boundary = covered ? rows[covered - 1].seq : prior!.boundary;
           version = Number(db.prepare("INSERT INTO summaries (conversation, boundary, content) VALUES (?, ?, ?)").run(id, boundary, content!).lastInsertRowid);
         }
-        db.prepare("INSERT INTO contexts (exchange, version, sources) VALUES (?, ?, ?)").run(exchange, version, JSON.stringify(recent.map(row => row.id)));
+        db.prepare("INSERT INTO contexts (exchange, version, sources, budget) VALUES (?, ?, ?, ?)")
+          .run(exchange, version, JSON.stringify(recent.map(row => row.id)), JSON.stringify(decision));
         db.exec("COMMIT");
       } catch (error) {
         db.exec("ROLLBACK");
         throw error;
       }
     });
-    return messages;
+    return { messages, replyAllowance };
   }
 
   context(id: string, exchange: string) {
     return this.access(db => {
-      const row = db.prepare(`SELECT e.user, c.sources, s.content FROM exchanges e JOIN contexts c ON c.exchange = e.id
+      const row = db.prepare(`SELECT e.user, c.sources, c.budget, s.content FROM exchanges e JOIN contexts c ON c.exchange = e.id
         LEFT JOIN summaries s ON s.version = c.version WHERE e.conversation = ? AND e.id = ?`).get(id, exchange);
       if (!row) throw new GatewayError(404, "context_unavailable", "Context is unavailable for this reply.");
       const sources = db.prepare(`SELECT e.id, e.seq, e.user, e.assistant FROM json_each(?) j JOIN exchanges e
         ON e.id = j.value WHERE e.conversation = ? ORDER BY j.key`).all(row.sources, id) as Exchange[];
-      return { messages: messagesFor(row.content as string | undefined, sources, { role: "user", content: String(row.user) }) };
+      return {
+        messages: messagesFor(row.content as string | undefined, sources, { role: "user", content: String(row.user) }),
+        budget: row.budget === null ? null : JSON.parse(String(row.budget)),
+      };
     });
   }
 

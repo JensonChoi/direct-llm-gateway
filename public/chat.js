@@ -100,6 +100,41 @@ function remember(id) {
   else localStorage.removeItem(selectionKey);
 }
 
+function budgetDetails(budget) {
+  const section = document.createElement("div");
+  if (!budget) {
+    section.textContent = "Historical budget information is unavailable";
+    return section;
+  }
+  const number = new Intl.NumberFormat("en");
+  const tokens = value => number.format(value) + (value === 1 ? " token" : " tokens");
+  let source = { loaded: "Loaded Ollama allocation", "per-model": "Per-model setting", default: "Default fallback" }[budget.source];
+  if (budget.loadedAllocation !== undefined) source += " (caps a loaded Ollama allocation of " + tokens(budget.loadedAllocation) + ")";
+  const figures = document.createElement("dl");
+  for (const [label, value] of [
+    ["Effective window", tokens(budget.effectiveWindow)], ["Window source", source],
+    ["Input budget", tokens(budget.inputBudget)], ["Reply allowance", tokens(budget.replyAllowance)],
+    ["Estimated input before compaction", tokens(budget.estimatedBefore)], ["Estimated input dispatched", tokens(budget.estimatedAfter)],
+  ]) {
+    const term = document.createElement("dt");
+    const description = document.createElement("dd");
+    term.textContent = label;
+    description.textContent = value;
+    figures.append(term, description);
+  }
+  const summary = document.createElement("div");
+  if (budget.summary === "generated") {
+    summary.textContent = "Generated a summary. Estimated input was " + tokens(budget.estimatedBefore)
+      + ", above the " + number.format(budget.inputBudget) + "-token input budget.";
+  } else if (budget.summary === "reused") {
+    summary.textContent = "Reused the previous summary because the input already fit the budget.";
+  } else {
+    summary.textContent = "The input fit without a summary.";
+  }
+  section.append(figures, summary);
+  return section;
+}
+
 function contextButton(reply, id, exchange) {
   const details = document.createElement("details");
   const label = document.createElement("summary");
@@ -114,8 +149,8 @@ function contextButton(reply, id, exchange) {
     content.textContent = "Loading…";
     try {
       const response = await api(endpoint + "/" + id + "/exchanges/" + exchange + "/context");
-      const { messages } = await response.json();
-      content.replaceChildren(...messages.map(message => {
+      const { messages, budget } = await response.json();
+      content.replaceChildren(budgetDetails(budget), ...messages.map(message => {
         const entry = document.createElement("p");
         entry.textContent = message.role + "\n" + message.content;
         return entry;

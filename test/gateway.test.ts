@@ -569,6 +569,7 @@ test("context configuration requires positive integer limits keyed by a model", 
   }
 });
 
+const estimate = (messages: readonly Message[]) => messages.reduce((sum, message) => sum + Buffer.byteLength(message.content) + 8, 0);
 const historyLabel = "Historical conversation summary:\n";
 for (const provider of ["ollama", "gemini", "openai"]) {
   test(provider + " keeps recent pairs, reuses its summary after restart and preserves older dispatches", async t => {
@@ -619,14 +620,27 @@ for (const provider of ["ollama", "gemini", "openai"]) {
     ]);
     assert.deepEqual(summaries, [batch(1, 2)]);
     await new Promise<void>(resolve => gateway.gateway.close(() => resolve()));
-    gateway = await fixture(t, handler, settings, loaded);
+    gateway = await fixture(t, handler, { historyPath, contextLimits: { [provider + "/m"]: 1024 } }, loaded);
     await send(5);
     assert.deepEqual(generations[4], [summary(1), ...pair(3), ...pair(4), pair(5)[0]]);
     await send(6);
     assert.deepEqual(generations[5], [summary(2), ...pair(5), pair(6)[0]]);
     assert.deepEqual(summaries[1], [{ role: "user", content: "Previous summary:\ncheckpoint 1" }, ...batch(3, 4)]);
-    const inspect = (chat: string) => fetch(new URL("/api/conversations/" + chat + "/exchanges/e4/context", gateway.url));
-    assert.deepEqual(await (await inspect("saved")).json(), { messages: generations[3] });
+    const inspect = (chat: string, n = 4) => fetch(new URL("/api/conversations/" + chat + "/exchanges/e" + n + "/context", gateway.url));
+    for (const [n, outcome, before] of [
+      [1, "none", generations[0]],
+      [4, "generated", [...generations[2], pair(3)[1], pair(4)[0]]],
+      [5, "reused", generations[4]],
+    ] as const) {
+      assert.deepEqual(await (await inspect("saved", n)).json(), {
+        messages: generations[n - 1],
+        budget: {
+          effectiveWindow: 1024, source: provider === "ollama" ? "loaded" : "per-model",
+          inputBudget: 768, replyAllowance: 256, estimatedBefore: estimate(before),
+          estimatedAfter: estimate(generations[n - 1]), summary: outcome,
+        },
+      });
+    }
     assert.equal((await inspect("other")).status, 404);
     const url = new URL("/api/conversations/saved", gateway.url);
     assert.equal((await (await fetch(url)).json()).exchanges.length, 6);
@@ -669,6 +683,16 @@ test("a smaller Ollama cap splits a Unicode exchange and failed or canceled batc
   assert.match(await (await send("switch")).text(), /\[DONE\]/);
   assert.equal(batches.flat().filter(m => m.content.startsWith("Assistant")).map(m => m.content.split("\n")[1]).join(""), long);
   assert.deepEqual(generations[1], [{ role: "user", content: historyLabel + "saved" }, { role: "user", content: "switch" }]);
+  const inspect = async (id: string) => (await (await fetch(new URL("/api/conversations/chat/exchanges/" + id + "/context", url))).json()).budget;
+  assert.deepEqual(await inspect("first"), {
+    effectiveWindow: 4096, source: "default", inputBudget: 3072, replyAllowance: 1024,
+    estimatedBefore: estimate(generations[0]), estimatedAfter: estimate(generations[0]), summary: "none",
+  });
+  assert.deepEqual(await inspect("switch"), {
+    effectiveWindow: 512, source: "per-model", loadedAllocation: 1024, inputBudget: 384, replyAllowance: 128,
+    estimatedBefore: estimate([...generations[0], { role: "assistant", content: long }, { role: "user", content: "switch" }]),
+    estimatedAfter: estimate(generations[1]), summary: "generated",
+  });
   for (mode of ["truncated", "empty", "oversized"]) {
     assert.match(await (await send(mode)).text(), /"invalid_summary"/);
   }
@@ -723,7 +747,7 @@ test("Chromium shows compaction progress and the exact context of a superseded r
   const reply = "r".repeat(110);
   const dispatches: Message[][] = [];
   let summaries = 0;
-  const { url } = await fixture(t, async (req, res) => {
+  const { url, gateway, historyPath } = await fixture(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
@@ -735,7 +759,7 @@ test("Chromium shows compaction progress and the exact context of a superseded r
       if (summaries === 1) await release.promise;
       res.end(JSON.stringify({ choices: [{ message: { content: "summary " + summaries }, finish_reason: "stop" }] }));
     }
-  }, { contextDefault: 1024, timeoutMs: 8000 });
+  }, { contextLimits: { "ollama/gemma4:12b": 1024 }, timeoutMs: 8000 }, [{ name: "gemma4:12b", context_length: 2048 }]);
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -756,10 +780,22 @@ test("Chromium shows compaction progress and the exact context of a superseded r
   await page.locator("article.user").last().getByText(prompts[5]).waitFor();
   assert.deepEqual(await page.locator("article.user p").allTextContents(), prompts);
   assert.deepEqual(await page.locator("article.assistant > p").allTextContents(), prompts.map(() => reply));
-  const fourth = page.locator("article.assistant").nth(3);
-  await fourth.getByText("View context sent").click();
-  await fourth.locator("details p").first().waitFor();
-  assert.deepEqual(await fourth.locator("details p").allTextContents(), dispatches[3].map(m => m.role + "\n" + m.content));
+  async function inspectFourth() {
+    const fourth = page.locator("article.assistant").nth(3);
+    await fourth.getByText("View context sent").click();
+    await fourth.locator("details p").first().waitFor();
+    assert.deepEqual(await fourth.locator("details p").allTextContents(), dispatches[3].map(m => m.role + "\n" + m.content));
+    assert.deepEqual(await fourth.locator("dd").allTextContents(), [
+      "1,024 tokens", "Per-model setting (caps a loaded Ollama allocation of 2,048 tokens)", "768 tokens", "256 tokens", "866 tokens", estimate(dispatches[3]) + " tokens",
+    ]);
+    await fourth.getByText("Generated a summary. Estimated input was 866 tokens, above the 768-token input budget.").waitFor();
+  }
+  await inspectFourth();
+  await new Promise<void>(resolve => gateway.close(() => resolve()));
+  const restarted = await fixture(t, () => assert.fail("inspection contacted the provider"), { historyPath, contextDefault: 8192 });
+  await page.goto(new URL("/", restarted.url).href);
+  await page.getByRole("button", { name: prompts[0].slice(0, 60) }).click();
+  await inspectFourth();
 });
 
 test("a timed-out summary leaves the full transcript available and no dispatch record", async t => {
@@ -787,14 +823,18 @@ test("existing chats retain their turns and identify replies without dispatch re
   db.exec(`CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, model TEXT, activity INTEGER);
     CREATE TABLE exchanges (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, conversation TEXT, model TEXT,
       user TEXT, assistant TEXT DEFAULT '', status TEXT DEFAULT 'active');
+    CREATE TABLE contexts (exchange TEXT PRIMARY KEY, version INTEGER, sources TEXT NOT NULL);
+    INSERT INTO contexts VALUES ('recorded', NULL, '["before"]');
     INSERT INTO conversations VALUES ('old', 'Legacy chat', 'ollama/m', 1);
-    INSERT INTO exchanges VALUES (1, 'before', 'old', 'ollama/m', 'first', 'legacy reply', 'completed');`);
+    INSERT INTO exchanges VALUES (1, 'before', 'old', 'ollama/m', 'first', 'legacy reply', 'completed');
+    INSERT INTO exchanges VALUES (2, 'recorded', 'old', 'ollama/m', 'second', 'saved reply', 'completed');`);
   db.close();
   const { url } = await fixture(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()).messages, [
-      { role: "user", content: "first" }, { role: "assistant", content: "legacy reply" }, { role: "user", content: "continue" },
+      { role: "user", content: "first" }, { role: "assistant", content: "legacy reply" },
+      { role: "user", content: "second" }, { role: "assistant", content: "saved reply" }, { role: "user", content: "continue" },
     ]);
     res.end("data: [DONE]\n\n");
   }, { historyPath });
@@ -808,5 +848,11 @@ test("existing chats retain their turns and identify replies without dispatch re
   await page.goto(new URL("/", url).href);
   await page.getByRole("button", { name: "Legacy chat" }).click();
   await page.locator("article.assistant").first().getByText("Context unavailable").waitFor();
-  assert.equal(await page.getByText("View context sent").count(), 1);
+  const legacy = page.locator("article.assistant").nth(1);
+  await legacy.getByText("View context sent").click();
+  await legacy.getByText("Historical budget information is unavailable").waitFor();
+  const recorded = await (await fetch(chat.href + "/exchanges/recorded/context")).json();
+  const messages = [{ role: "user", content: "first" }, { role: "assistant", content: "legacy reply" }, { role: "user", content: "second" }];
+  assert.deepEqual(recorded, { messages, budget: null });
+  assert.deepEqual(await legacy.locator("details p").allTextContents(), messages.map(m => m.role + "\n" + m.content));
 });

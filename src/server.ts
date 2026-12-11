@@ -117,8 +117,7 @@ export function createGateway(config: Config, log = console.info) {
       let outputLimit;
       if (conversation && exchange) {
         const window = await contextWindow(chat, config, upstream.signal);
-        outputLimit = window - Math.floor(window * 0.75);
-        chat.messages = await history.prepare(conversation, exchange, chat.messages[0], window, upstream.signal,
+        const prepared = await history.prepare(conversation, exchange, chat.messages[0], window, upstream.signal,
           () => res.write('data: {"status":"summarizing"}\n\n'),
           async (messages, limit) => {
             const request = { ...chat, messages, sampling: {}, stream: false };
@@ -127,6 +126,8 @@ export function createGateway(config: Config, log = console.info) {
             if (choice.finish_reason !== "stop") throw new GatewayError(502, "invalid_summary", "The model did not finish the summary. Retry or choose a larger model.");
             return choice.message.content;
           });
+        chat.messages = prepared.messages;
+        outputLimit = prepared.replyAllowance;
         res.write('data: {"status":"dispatching"}\n\n');
       }
       const response = await callProvider(chat, config, upstream.signal, headers, outputLimit);
