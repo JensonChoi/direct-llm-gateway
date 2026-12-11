@@ -209,7 +209,7 @@ export class History {
 
   async prepare(id: string, exchange: string, user: Message, window: ContextWindow, signal: AbortSignal,
     onSummarizing: () => void, summarize: (messages: Message[], maxTokens: number) => Promise<string>) {
-    const budget = Math.floor(window.effectiveWindow / 4);
+    const budget = Math.floor(window.effectiveWindow / 2);
     if (cost(user.content) > budget) {
       throw new GatewayError(422, "message_too_large", "Your message exceeds this model's input budget. Shorten it or choose a larger context window.");
     }
@@ -230,7 +230,7 @@ export class History {
       onSummarizing();
       const target = Math.floor(budget * 0.75);
       const afterUser = userCost + cost(summaryPrefix);
-      const maxTokens = Math.min(1024, Math.floor(budget / 6));
+      const maxTokens = Math.min(1024, Math.floor(window.effectiveWindow / 8));
       const targetBytes = Math.min(maxTokens, budget - afterUser);
       if (targetBytes < 1) throw noRoom();
       let retained = afterUser;

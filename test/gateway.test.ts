@@ -286,7 +286,7 @@ test("browser streams incrementally, recovers from failures and sends only compl
   }
   await send("Follow up");
   await done();
-  assert.deepEqual(requests.at(-1), { model: "example:4b", max_tokens: 3072, stream: true, messages: [
+  assert.deepEqual(requests.at(-1), { model: "example:4b", max_tokens: 2048, stream: true, messages: [
     { role: "user", content: "Start" }, { role: "assistant", content: "First fragment" },
     { role: "user", content: "Follow up" },
   ] });
@@ -307,7 +307,8 @@ function submit(url: string, id: string, exchangeId: string, message: string, si
   });
 }
 
-test("saved Ollama Qwen 3.5 replies request visible output with thinking disabled", async t => {
+test("Chromium saves Ollama thinking choices and sends them with later replies", async t => {
+  const efforts: (string | undefined)[] = [];
   const { url, chat } = await fixture(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -316,16 +317,79 @@ test("saved Ollama Qwen 3.5 replies request visible output with thinking disable
       assert.equal(body.reasoning_effort, undefined);
       return res.end(JSON.stringify(answer));
     }
-    assert.equal(body.reasoning_effort, "none");
-    assert.equal(body.max_tokens, 3072);
+    efforts.push(body.reasoning_effort);
     res.end(event({ choices: [{ delta: { content: "A haiku" } }] }) + "data: [DONE]\n\n");
   });
-  for (const size of ["4b", "9b"]) {
-    const model = "ollama/qwen3.5:" + size;
-    const reply = await submit(url, size, size, "Write me a haiku", undefined, model);
-    assert.match(await reply.text(), /"content":"A haiku"/);
-    assert.deepEqual(await (await chat(model)).json(), answer);
+  const model = "ollama/qwen3.5:4b";
+  assert.deepEqual(await (await chat(model)).json(), answer);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  const setting = page.getByLabel("Thinking", { exact: true });
+  async function send(prompt: string) {
+    await page.getByRole("tab", { name: "Chat", exact: true }).click();
+    await page.fill("#message", prompt);
+    await page.click("#send");
+    await page.getByText("Reply complete", { exact: true }).waitFor();
   }
+  await page.getByRole("tab", { name: "Model settings" }).click();
+  await page.fill("#model", "qwen3.5:4b");
+  assert.equal(await setting.inputValue(), "");
+  await send("Write me a haiku");
+  await page.getByRole("tab", { name: "Model settings" }).click();
+  const saved = page.waitForResponse(response => response.request().method() === "PATCH" && response.ok());
+  await setting.selectOption("disabled");
+  await saved;
+  await page.reload();
+  await page.getByRole("tab", { name: "Model settings" }).click();
+  assert.equal(await setting.inputValue(), "disabled");
+  await send("Try another haiku");
+  await page.getByRole("tab", { name: "Model settings" }).click();
+  await setting.selectOption("enabled");
+  await send("Try a third haiku");
+  await page.getByRole("tab", { name: "Model settings" }).click();
+  await setting.selectOption("");
+  await send("Try a final haiku");
+  await page.getByRole("tab", { name: "Model settings" }).click();
+  await page.selectOption("#provider", "OpenAI");
+  assert.equal(await setting.isVisible(), false);
+  assert.deepEqual(efforts, [undefined, "none", "medium", undefined]);
+});
+
+test("Chromium explains when an Ollama reply reaches its token limit before showing text", async t => {
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    const delta = body.reasoning_effort === "none" ? { content: "A visible reply" } : { reasoning: "internal" };
+    res.end(event({ choices: [{ delta, finish_reason: null }] })
+      + event({ choices: [{ delta: {}, finish_reason: "length" }] }) + "data: [DONE]\n\n");
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  await page.getByRole("tab", { name: "Model settings" }).click();
+  await page.fill("#model", "qwen3.5:4b");
+  await page.selectOption("#thinking", "enabled");
+  await page.getByRole("tab", { name: "Chat", exact: true }).click();
+  await page.fill("#message", "Write me a haiku");
+  await page.click("#send");
+  await page.getByRole("alert").getByText(
+    "The model reached its reply token limit before returning any visible text. Try setting Thinking to Disabled in Model settings.",
+    { exact: true },
+  ).waitFor();
+  const id = await page.evaluate(() => localStorage.getItem("direct.selectedChat"));
+  const saved = await (await fetch(new URL("/api/conversations/" + id, url))).json();
+  assert.equal(saved.exchanges[0].status, "failed");
+  assert.equal(saved.exchanges[0].hasContext, true);
+  await page.getByRole("tab", { name: "Model settings" }).click();
+  await page.selectOption("#thinking", "disabled");
+  await page.getByRole("tab", { name: "Chat", exact: true }).click();
+  await page.click("#send");
+  await page.getByText("A visible reply", { exact: true }).waitFor();
+  await page.getByText("Reply complete", { exact: true }).waitFor();
 });
 
 test("CLI leaves storage unopened, and competing or repeated exchange IDs never dispatch twice", async t => {
@@ -480,7 +544,7 @@ test("fresh Chromium profiles resume isolated chats after the gateway changes po
   await fresh.fill("#message", "Continue");
   await fresh.click("#send");
   await done(fresh);
-  assert.deepEqual(requests.at(-1), { model: "local/second", max_tokens: 3072, temperature: 0.2, stream: true, messages: [
+  assert.deepEqual(requests.at(-1), { model: "local/second", max_tokens: 2048, temperature: 0.2, stream: true, messages: [
     { role: "user", content: "Older" }, { role: "assistant", content: "Answer to Older" },
     { role: "user", content: "Continue" },
   ] });
@@ -581,10 +645,10 @@ test("the sandbox maps temperature to each provider and rejects invalid values",
 });
 
 test("context configuration requires positive integer limits keyed by a model", () => {
-  assert.deepEqual(contextConfig({}), { contextDefault: undefined, contextLimits: {} });
-  assert.deepEqual(contextConfig({ CHAT_CONTEXT_DEFAULT: "512", CHAT_CONTEXT_LIMITS: '{"openai/m":1024}' }),
-    { contextDefault: 512, contextLimits: { "openai/m": 1024 } });
-  for (const value of ["", "-1", "1.5", "NaN"]) assert.throws(() => contextConfig({ CHAT_CONTEXT_DEFAULT: value }));
+  assert.deepEqual(contextConfig({}), { contextLimits: {} });
+  assert.deepEqual(contextConfig({ CHAT_CONTEXT_LIMITS: '{"openai/m":1024}' }),
+    { contextLimits: { "openai/m": 1024 } });
+  assert.deepEqual(contextConfig({ CHAT_CONTEXT_DEFAULT: "4096" }), { contextLimits: {} });
   for (const value of ["{", "null", "[]", '{"m":1}', '{"openai/m":"512"}']) {
     assert.throws(() => contextConfig({ CHAT_CONTEXT_LIMITS: value }));
   }
@@ -596,10 +660,10 @@ test("saved OpenAI and Gemini replies use the 16,384-token fallback", async t =>
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
     if (req.url!.startsWith("/gemini/")) {
-      assert.equal(body.generationConfig.maxOutputTokens, 12288);
+      assert.equal(body.generationConfig.maxOutputTokens, 8192);
       res.end(event(candidate("reply", "STOP")));
     } else {
-      assert.equal(body.max_completion_tokens, 12288);
+      assert.equal(body.max_completion_tokens, 8192);
       res.end(event({ choices: [{ delta: { content: "reply" } }] }) + "data: [DONE]\n\n");
     }
   }, contextConfig({}));
@@ -608,7 +672,7 @@ test("saved OpenAI and Gemini replies use the 16,384-token fallback", async t =>
     assert.match(await response.text(), /\[DONE\]/);
     const context = await fetch(new URL("/api/conversations/" + provider + "/exchanges/" + provider + "-first/context", url));
     assert.deepEqual((await context.json()).budget, {
-      effectiveWindow: 16384, source: "default", inputBudget: 4096, replyAllowance: 12288,
+      effectiveWindow: 16384, source: "default", inputBudget: 8192, replyAllowance: 8192,
       estimatedBefore: 13, estimatedAfter: 13, summary: "none",
     });
   }
@@ -619,8 +683,8 @@ const historyLabel = "Historical conversation summary:\n";
 for (const provider of ["ollama", "gemini", "openai"]) {
   test(provider + " keeps recent pairs, reuses its summary after restart and preserves older dispatches", async t => {
     const historyPath = await historyFile(t);
-    const prompt = (n: number) => String(n).repeat(120);
-    const reply = "r".repeat(110);
+    const prompt = (n: number) => String(n).repeat(115);
+    const reply = "r".repeat(87);
     const pair = (n: number): Message[] => [{ role: "user", content: prompt(n) }, { role: "assistant", content: reply }];
     const generations: Message[][] = [];
     const summaries: Message[][] = [];
@@ -637,20 +701,20 @@ for (const provider of ["ollama", "gemini", "openai"]) {
       })) : body.messages;
       const limit = gemini ? body.generationConfig.maxOutputTokens : body.max_completion_tokens ?? body.max_tokens;
       if (stream) {
-        assert.equal(limit, 2304);
+        assert.equal(limit, 768);
         assert.equal(body.systemInstruction, undefined);
         generations.push(turns);
         res.end(gemini ? event(candidate(reply, "STOP")) : event({ choices: [{ delta: { content: reply } }] }) + "data: [DONE]\n\n");
       } else {
-        assert.equal(limit, 128);
+        assert.equal(limit, 192);
         assert.match(gemini ? body.systemInstruction.parts[0].text : turns[0].content, /historical data/);
         summaries.push(gemini ? turns : turns.slice(1));
         const content = "checkpoint " + summaries.length;
         res.end(JSON.stringify(gemini ? candidate(content, "STOP") : { choices: [{ message: { content }, finish_reason: "stop" }] }));
       }
     };
-    const settings = { historyPath, contextLimits: { [provider + "/m"]: provider === "ollama" ? 6144 : 3072 } };
-    const loaded = [{ name: "m:latest", context_length: 3072 }];
+    const settings = { historyPath, contextLimits: { [provider + "/m"]: provider === "ollama" ? 3072 : 1536 } };
+    const loaded = [{ name: "m:latest", context_length: 1536 }];
     let gateway = await fixture(t, handler, settings, loaded);
     const send = async (n: number) => {
       const res = await submit(gateway.url, "saved", "e" + n, prompt(n), undefined, provider + "/m");
@@ -665,7 +729,7 @@ for (const provider of ["ollama", "gemini", "openai"]) {
     ]);
     assert.deepEqual(summaries, [batch(1, 2)]);
     await new Promise<void>(resolve => gateway.gateway.close(() => resolve()));
-    gateway = await fixture(t, handler, { historyPath, contextLimits: { [provider + "/m"]: 3072 } }, loaded);
+    gateway = await fixture(t, handler, { historyPath, contextLimits: { [provider + "/m"]: 1536 } }, loaded);
     await send(5);
     assert.deepEqual(generations[4], [summary(1), ...pair(3), ...pair(4), pair(5)[0]]);
     await send(6);
@@ -680,8 +744,8 @@ for (const provider of ["ollama", "gemini", "openai"]) {
       assert.deepEqual(await (await inspect("saved", n)).json(), {
         messages: generations[n - 1],
         budget: {
-          effectiveWindow: 3072, source: provider === "ollama" ? "loaded" : "per-model",
-          inputBudget: 768, replyAllowance: 2304, estimatedBefore: estimate(before),
+          effectiveWindow: 1536, source: provider === "ollama" ? "loaded" : "per-model",
+          inputBudget: 768, replyAllowance: 768, estimatedBefore: estimate(before),
           estimatedAfter: estimate(generations[n - 1]), summary: outcome,
         },
       });
@@ -722,7 +786,7 @@ test("a smaller Ollama cap splits a Unicode exchange and failed or canceled batc
     }
     const content = mode === "oversized" ? "x".repeat(385) : mode === "empty" ? " " : "saved";
     res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: mode === "truncated" ? "length" : "stop" }] }));
-  }, { contextLimits: { "ollama/small": 1536 } }, [{ model: "small", context_length: 3072 }]);
+  }, { contextLimits: { "ollama/small": 768 } }, [{ model: "small", context_length: 1536 }]);
   await (await submit(url, "chat", "first", "start")).text();
   const send = (id: string, signal?: AbortSignal) => submit(url, "chat", id, id, signal, "ollama/small");
   assert.match(await (await send("switch")).text(), /\[DONE\]/);
@@ -730,11 +794,11 @@ test("a smaller Ollama cap splits a Unicode exchange and failed or canceled batc
   assert.deepEqual(generations[1], [{ role: "user", content: historyLabel + "saved" }, { role: "user", content: "switch" }]);
   const inspect = async (id: string) => (await (await fetch(new URL("/api/conversations/chat/exchanges/" + id + "/context", url))).json()).budget;
   assert.deepEqual(await inspect("first"), {
-    effectiveWindow: 4096, source: "default", inputBudget: 1024, replyAllowance: 3072,
+    effectiveWindow: 4096, source: "default", inputBudget: 2048, replyAllowance: 2048,
     estimatedBefore: estimate(generations[0]), estimatedAfter: estimate(generations[0]), summary: "none",
   });
   assert.deepEqual(await inspect("switch"), {
-    effectiveWindow: 1536, source: "per-model", loadedAllocation: 3072, inputBudget: 384, replyAllowance: 1152,
+    effectiveWindow: 768, source: "per-model", loadedAllocation: 1536, inputBudget: 384, replyAllowance: 384,
     estimatedBefore: estimate([...generations[0], { role: "assistant", content: long }, { role: "user", content: "switch" }]),
     estimatedAfter: estimate(generations[1]), summary: "generated",
   });
@@ -772,13 +836,13 @@ test("a normally finished summary may exceed the byte target when the assembled 
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
     if (!body.stream) {
-      assert.equal(body.max_tokens, 128);
+      assert.equal(body.max_tokens, 192);
       assert.ok(Buffer.byteLength(summary) > body.max_tokens);
       return res.end(JSON.stringify({ choices: [{ message: { content: summary }, finish_reason: "stop" }] }));
     }
     generations.push(body.messages);
     res.end(event({ choices: [{ delta: { content: "a".repeat(500) } }] }) + "data: [DONE]\n\n");
-  }, { contextDefault: 3072 });
+  }, { contextLimits: { "ollama/m": 1536 } });
   await (await submit(url, "chat", "first", "u".repeat(270))).text();
   assert.match(await (await submit(url, "chat", "next", "continue")).text(), /\[DONE\]/);
   assert.deepEqual(generations[1], [
@@ -788,8 +852,8 @@ test("a normally finished summary may exceed the byte target when the assembled 
 
 test("Chromium shows compaction progress and the exact context of a superseded reply", { timeout: 15000 }, async t => {
   const release = Promise.withResolvers<void>();
-  const prompts = Array.from({ length: 6 }, (_, i) => String(i + 1).repeat(120));
-  const reply = "r".repeat(110);
+  const prompts = Array.from({ length: 6 }, (_, i) => String(i + 1).repeat(115));
+  const reply = "r".repeat(87);
   const dispatches: Message[][] = [];
   let summaries = 0;
   const { url, gateway, historyPath } = await fixture(t, async (req, res) => {
@@ -804,7 +868,7 @@ test("Chromium shows compaction progress and the exact context of a superseded r
       if (summaries === 1) await release.promise;
       res.end(JSON.stringify({ choices: [{ message: { content: "summary " + summaries }, finish_reason: "stop" }] }));
     }
-  }, { contextLimits: { "ollama/gemma4:12b": 3072 }, timeoutMs: 8000 }, [{ name: "gemma4:12b", context_length: 6144 }]);
+  }, { contextLimits: { "ollama/gemma4:12b": 1536 }, timeoutMs: 8000 }, [{ name: "gemma4:12b", context_length: 3072 }]);
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -831,13 +895,13 @@ test("Chromium shows compaction progress and the exact context of a superseded r
     await fourth.locator("details p").first().waitFor();
     assert.deepEqual(await fourth.locator("details p").allTextContents(), dispatches[3].map(m => m.role + "\n" + m.content));
     assert.deepEqual(await fourth.locator("dd").allTextContents(), [
-      "3,072 tokens", "Per-model setting (caps a loaded Ollama allocation of 6,144 tokens)", "768 tokens", "2,304 tokens", "866 tokens", estimate(dispatches[3]) + " tokens",
+      "1,536 tokens", "Per-model setting (caps a loaded Ollama allocation of 3,072 tokens)", "768 tokens", "768 tokens", "777 tokens", estimate(dispatches[3]) + " tokens",
     ]);
-    await fourth.getByText("Generated a summary. Estimated input was 866 tokens, above the 768-token input budget.").waitFor();
+    await fourth.getByText("Generated a summary. Estimated input was 777 tokens, above the 768-token input budget.").waitFor();
   }
   await inspectFourth();
   await new Promise<void>(resolve => gateway.close(() => resolve()));
-  const restarted = await fixture(t, () => assert.fail("inspection contacted the provider"), { historyPath, contextDefault: 8192 });
+  const restarted = await fixture(t, () => assert.fail("inspection contacted the provider"), { historyPath, contextLimits: { "ollama/gemma4:12b": 8192 } });
   await page.goto(new URL("/", restarted.url).href);
   await page.getByRole("button", { name: prompts[0].slice(0, 60) }).click();
   await inspectFourth();
@@ -850,7 +914,7 @@ test("a timed-out summary leaves the full transcript available and no dispatch r
     if (JSON.parse(Buffer.concat(chunks).toString()).stream) {
       res.end(event({ choices: [{ delta: { content: "answer".repeat(200) } }] }) + "data: [DONE]\n\n");
     }
-  }, { timeoutMs: 150, contextDefault: 3072 });
+  }, { timeoutMs: 150, contextLimits: { "ollama/m": 1536 } });
   await (await submit(url, "saved", "one", "hello")).text();
   const response = await (await submit(url, "saved", "two", "continue")).text();
   assert.match(response, /"summarizing"/);

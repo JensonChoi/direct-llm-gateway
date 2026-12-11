@@ -3,7 +3,7 @@ import type { ChatRequest, Message } from "./protocol.ts";
 
 export type Config = {
   openaiUrl: string; geminiUrl: string; ollamaUrl: string;
-  contextDefault?: number; contextLimits?: Record<string, number>;
+  contextLimits?: Record<string, number>;
   historyPath?: string; openaiKey?: string; geminiKey?: string; timeoutMs: number;
 };
 
@@ -13,7 +13,7 @@ export type ContextWindow = {
 
 export async function contextWindow(chat: ChatRequest, config: Config, signal: AbortSignal): Promise<ContextWindow> {
   const cap = config.contextLimits?.[chat.provider + "/" + chat.id];
-  const defaultWindow = config.contextDefault ?? (chat.provider === "ollama" ? 4096 : 16384);
+  const defaultWindow = chat.provider === "ollama" ? 4096 : 16384;
   const fallback: ContextWindow = cap === undefined
     ? { effectiveWindow: defaultWindow, source: "default" }
     : { effectiveWindow: cap, source: "per-model" };
@@ -68,7 +68,7 @@ export function providerHeaders(chat: ChatRequest, config: Config) {
 export async function callProvider(chat: ChatRequest, config: Config, signal: AbortSignal, headers = providerHeaders(chat, config), outputLimit?: number) {
   let url: string;
   let body: unknown;
-  const { temperature } = chat.sampling;
+  const { temperature, thinking } = chat.sampling;
   if (chat.provider === "gemini") {
     const method = chat.stream ? "streamGenerateContent?alt=sse" : "generateContent";
     url = config.geminiUrl + "/models/" + encodeURIComponent(chat.id) + ":" + method;
@@ -79,7 +79,7 @@ export async function callProvider(chat: ChatRequest, config: Config, signal: Ab
     const openai = chat.provider === "openai";
     url = (openai ? config.openaiUrl : config.ollamaUrl) + "/chat/completions";
     body = { model: chat.id, messages: chat.messages, stream: chat.stream, temperature,
-      ...(!openai && outputLimit !== undefined && /^qwen3\.5(?::|$)/i.test(chat.id) && { reasoning_effort: "none" }),
+      ...(!openai && outputLimit !== undefined && thinking !== undefined && { reasoning_effort: thinking ? "medium" : "none" }),
       ...(openai ? { max_completion_tokens: outputLimit } : { max_tokens: outputLimit }) };
   }
   const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
