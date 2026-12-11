@@ -38,15 +38,15 @@ export function parseModel(model: unknown) {
   return { provider: provider as "openai" | "gemini" | "ollama", id };
 }
 
-export type Sampling = { temperature?: number };
+export type Sampling = { temperature?: number; thinking?: boolean };
 
 export function parseSampling(input: unknown): Sampling {
-  const { temperature } = record(input);
-  if (temperature === undefined) return {};
-  if (typeof temperature !== "number" || !Number.isFinite(temperature) || temperature < 0 || temperature > 2) {
+  const { temperature, thinking } = record(input);
+  if (temperature !== undefined && (typeof temperature !== "number" || !Number.isFinite(temperature) || temperature < 0 || temperature > 2)) {
     invalid("Temperature must be a number between 0 and 2.");
   }
-  return { temperature };
+  if (thinking !== undefined && typeof thinking !== "boolean") invalid("Thinking must be a boolean.");
+  return { ...(temperature !== undefined && { temperature }), ...(thinking !== undefined && { thinking }) };
 }
 
 export function parseRequest(input: unknown) {
@@ -107,7 +107,6 @@ export function contextConfig(env: NodeJS.ProcessEnv) {
     }
     return value;
   }
-  const contextDefault = limit(Number(env.CHAT_CONTEXT_DEFAULT ?? 4096), "CHAT_CONTEXT_DEFAULT");
   const parsed = JSON.parse(env.CHAT_CONTEXT_LIMITS ?? "{}");
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("CHAT_CONTEXT_LIMITS must be a JSON object keyed by provider/model.");
@@ -117,5 +116,5 @@ export function contextConfig(env: NodeJS.ProcessEnv) {
     parseModel(key);
     contextLimits[key] = limit(value, key);
   }
-  return { contextDefault, contextLimits };
+  return { contextLimits };
 }

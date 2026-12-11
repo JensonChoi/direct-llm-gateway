@@ -117,28 +117,41 @@ export function createGateway(config: Config, log = console.info) {
       let outputLimit;
       if (conversation && exchange) {
         const window = await contextWindow(chat, config, upstream.signal);
-        outputLimit = window - Math.floor(window * 0.75);
-        chat.messages = await history.prepare(conversation, exchange, chat.messages[0], window, upstream.signal,
+        const prepared = await history.prepare(conversation, exchange, chat.messages[0], window, upstream.signal,
           () => res.write('data: {"status":"summarizing"}\n\n'),
           async (messages, limit) => {
-            const request = { ...chat, messages, sampling: {}, stream: false };
+            const request = { ...chat, messages, sampling: { thinking: chat.sampling.thinking }, stream: false };
             const result = await callProvider(request, config, upstream.signal, headers, limit);
             const choice = completion(request, await result.json());
             if (choice.finish_reason !== "stop") throw new GatewayError(502, "invalid_summary", "The model did not finish the summary. Retry or choose a larger model.");
             return choice.message.content;
           });
+        chat.messages = prepared.messages;
+        outputLimit = prepared.replyAllowance;
         res.write('data: {"status":"dispatching"}\n\n');
       }
       const response = await callProvider(chat, config, upstream.signal, headers, outputLimit);
       if (chat.stream) {
+        let hasVisibleReply = false;
+        let hitReplyLimit = false;
         for await (const choice of streamChoices(chat, response)) {
           if (!res.headersSent) res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
-          if (exchange && choice.delta.content) history.append(exchange, choice.delta.content);
+          if (exchange && choice.delta.content) {
+            hasVisibleReply ||= Boolean(choice.delta.content.trim());
+            history.append(exchange, choice.delta.content);
+          }
+          hitReplyLimit ||= choice.finish_reason === "length";
           const event = "data: " + JSON.stringify({ choices: [choice] }) + "\n\n";
           if (!res.write(event)) await once(res, "drain", { signal: upstream.signal });
         }
         if (!res.headersSent) res.writeHead(200, { "Content-Type": "text/event-stream" });
         upstream.signal.throwIfAborted();
+        if (exchange && chat.provider === "ollama" && hitReplyLimit && !hasVisibleReply) {
+          const suggestion = chat.sampling.thinking === false ? ""
+            : " Try setting Thinking to Disabled in Model settings.";
+          throw new GatewayError(502, "empty_reply_at_limit",
+            "The model reached its reply token limit before returning any visible text." + suggestion);
+        }
         if (exchange) history.finish(exchange, "completed");
         res.end("data: [DONE]\n\n");
       } else {

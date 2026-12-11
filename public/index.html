@@ -36,6 +36,15 @@
           <label for="temperature">Temperature</label>
           <input id="temperature" type="number" min="0" max="2" step="any" placeholder="Model default" aria-describedby="temp-help">
           <small id="temp-help">Lower values favor predictable wording. Higher values encourage variety.</small>
+          <div id="thinking-setting" hidden>
+            <label for="thinking">Thinking</label>
+            <select id="thinking" aria-describedby="thinking-help">
+              <option value="">Model default</option>
+              <option value="enabled">Enabled</option>
+              <option value="disabled">Disabled</option>
+            </select>
+            <small id="thinking-help">Available for Ollama models with thinking controls.</small>
+          </div>
         </fieldset>
       </section>
       <section id="chat-panel" role="tabpanel" aria-labelledby="chat-tab">

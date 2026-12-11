@@ -61,7 +61,11 @@ textarea { width: 100%; resize: vertical; max-height: 25vh; padding: 5px; border
 #connection { overflow-y: auto; padding: 3px 8px 12px 3px; }
 #sampling { margin: 22px 0 0; border: 1px solid #bfcac0; border-radius: 9px; padding: 12px; }
 #sampling legend { font-weight: 600; }
+#thinking-setting { margin-top: 14px; }
 #sampling small { display: block; margin-top: 5px; }
 article details { margin-top: 8px; font-size: 13px; }
 article summary { cursor: pointer; color: #365c48; }
 article details p { border-left: 2px solid #cbd4c9; padding-left: 10px; margin-top: 8px; }
+article details dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; }
+article details dt { font-weight: 600; }
+article details dd { margin: 0; }

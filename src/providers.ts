@@ -3,13 +3,20 @@ import type { ChatRequest, Message } from "./protocol.ts";
 
 export type Config = {
   openaiUrl: string; geminiUrl: string; ollamaUrl: string;
-  contextDefault?: number; contextLimits?: Record<string, number>;
+  contextLimits?: Record<string, number>;
   historyPath?: string; openaiKey?: string; geminiKey?: string; timeoutMs: number;
 };
 
-export async function contextWindow(chat: ChatRequest, config: Config, signal: AbortSignal) {
+export type ContextWindow = {
+  effectiveWindow: number; source: "loaded" | "per-model" | "default"; loadedAllocation?: number;
+};
+
+export async function contextWindow(chat: ChatRequest, config: Config, signal: AbortSignal): Promise<ContextWindow> {
   const cap = config.contextLimits?.[chat.provider + "/" + chat.id];
-  const fallback = cap ?? config.contextDefault ?? 4096;
+  const defaultWindow = chat.provider === "ollama" ? 4096 : 16384;
+  const fallback: ContextWindow = cap === undefined
+    ? { effectiveWindow: defaultWindow, source: "default" }
+    : { effectiveWindow: cap, source: "per-model" };
   if (chat.provider !== "ollama") return fallback;
   try {
     const url = config.ollamaUrl.replace(/\/v1$/, "") + "/api/ps";
@@ -19,7 +26,9 @@ export async function contextWindow(chat: ChatRequest, config: Config, signal: A
       const loaded = Array.isArray(models) && models.find(({ name, model }) =>
         [name, model].some(id => id === chat.id || id === chat.id + ":latest"));
       if (Number.isSafeInteger(loaded?.context_length) && loaded.context_length > 0) {
-        return Math.min(loaded.context_length, cap ?? Infinity);
+        const loadedAllocation = loaded.context_length;
+        if (cap !== undefined && cap < loadedAllocation) return { ...fallback, loadedAllocation };
+        return { effectiveWindow: loadedAllocation, source: "loaded" };
       }
     } else await response.body?.cancel();
   } catch {
@@ -59,7 +68,7 @@ export function providerHeaders(chat: ChatRequest, config: Config) {
 export async function callProvider(chat: ChatRequest, config: Config, signal: AbortSignal, headers = providerHeaders(chat, config), outputLimit?: number) {
   let url: string;
   let body: unknown;
-  const { temperature } = chat.sampling;
+  const { temperature, thinking } = chat.sampling;
   if (chat.provider === "gemini") {
     const method = chat.stream ? "streamGenerateContent?alt=sse" : "generateContent";
     url = config.geminiUrl + "/models/" + encodeURIComponent(chat.id) + ":" + method;
@@ -70,6 +79,7 @@ export async function callProvider(chat: ChatRequest, config: Config, signal: Ab
     const openai = chat.provider === "openai";
     url = (openai ? config.openaiUrl : config.ollamaUrl) + "/chat/completions";
     body = { model: chat.id, messages: chat.messages, stream: chat.stream, temperature,
+      ...(!openai && outputLimit !== undefined && thinking !== undefined && { reasoning_effort: thinking ? "medium" : "none" }),
       ...(openai ? { max_completion_tokens: outputLimit } : { max_tokens: outputLimit }) };
   }
   const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });

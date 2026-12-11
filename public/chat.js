@@ -7,6 +7,8 @@ const form = document.querySelector("form");
 const empty = byId("empty");
 const models = { Ollama: model.value, OpenAI: "gpt-5.4-mini", Gemini: "gemini-3.5-flash-lite" };
 const temperature = byId("temperature");
+const thinking = byId("thinking");
+thinking.onchange = saveConnection;
 temperature.oninput = controls;
 temperature.onchange = () => {
   if (temperature.reportValidity()) saveConnection();
@@ -14,6 +16,13 @@ temperature.onchange = () => {
 
 function temperatureValue() {
   return temperature.value === "" ? undefined : temperature.valueAsNumber;
+}
+
+function samplingSettings() {
+  return {
+    temperature: temperatureValue(),
+    thinking: provider.value === "Ollama" && thinking.value ? thinking.value === "enabled" : undefined,
+  };
 }
 
 const endpoint = "/api/conversations";
@@ -100,6 +109,41 @@ function remember(id) {
   else localStorage.removeItem(selectionKey);
 }
 
+function budgetDetails(budget) {
+  const section = document.createElement("div");
+  if (!budget) {
+    section.textContent = "Historical budget information is unavailable";
+    return section;
+  }
+  const number = new Intl.NumberFormat("en");
+  const tokens = value => number.format(value) + (value === 1 ? " token" : " tokens");
+  let source = { loaded: "Loaded Ollama allocation", "per-model": "Per-model setting", default: "Default fallback" }[budget.source];
+  if (budget.loadedAllocation !== undefined) source += " (caps a loaded Ollama allocation of " + tokens(budget.loadedAllocation) + ")";
+  const figures = document.createElement("dl");
+  for (const [label, value] of [
+    ["Effective window", tokens(budget.effectiveWindow)], ["Window source", source],
+    ["Input budget", tokens(budget.inputBudget)], ["Reply allowance", tokens(budget.replyAllowance)],
+    ["Estimated input before compaction", tokens(budget.estimatedBefore)], ["Estimated input dispatched", tokens(budget.estimatedAfter)],
+  ]) {
+    const term = document.createElement("dt");
+    const description = document.createElement("dd");
+    term.textContent = label;
+    description.textContent = value;
+    figures.append(term, description);
+  }
+  const summary = document.createElement("div");
+  if (budget.summary === "generated") {
+    summary.textContent = "Generated a summary. Estimated input was " + tokens(budget.estimatedBefore)
+      + ", above the " + number.format(budget.inputBudget) + "-token input budget.";
+  } else if (budget.summary === "reused") {
+    summary.textContent = "Reused the previous summary because the input already fit the budget.";
+  } else {
+    summary.textContent = "The input fit without a summary.";
+  }
+  section.append(figures, summary);
+  return section;
+}
+
 function contextButton(reply, id, exchange) {
   const details = document.createElement("details");
   const label = document.createElement("summary");
@@ -114,8 +158,8 @@ function contextButton(reply, id, exchange) {
     content.textContent = "Loading…";
     try {
       const response = await api(endpoint + "/" + id + "/exchanges/" + exchange + "/context");
-      const { messages } = await response.json();
-      content.replaceChildren(...messages.map(message => {
+      const { messages, budget } = await response.json();
+      content.replaceChildren(budgetDetails(budget), ...messages.map(message => {
         const entry = document.createElement("p");
         entry.textContent = message.role + "\n" + message.content;
         return entry;
@@ -129,6 +173,7 @@ function contextButton(reply, id, exchange) {
 
 function renderChat(chat) {
   temperature.value = chat.sampling?.temperature ?? "";
+  thinking.value = { true: "enabled", false: "disabled" }[chat.sampling?.thinking] ?? "";
   const slash = chat.model.indexOf("/");
   provider.value = names[chat.model.slice(0, slash)];
   models[provider.value] = model.value = chat.model.slice(slash + 1);
@@ -154,7 +199,10 @@ async function openChat(id) {
   loading = true;
   showError(null);
   remember(id);
-  if (!id) temperature.value = "";
+  if (!id) {
+    temperature.value = "";
+    thinking.value = "";
+  }
   byId("toggle").setAttribute("aria-expanded", "false");
   tab(false);
   transcript.replaceChildren(empty);
@@ -193,7 +241,7 @@ async function openChat(id) {
 function saveConnection() {
   if (!selected || loading || !model.value.trim() || !temperature.validity.valid) return;
   const url = endpoint + "/" + selected;
-  const options = jsonRequest("PATCH", { model: modelId(), temperature: temperatureValue() });
+  const options = jsonRequest("PATCH", { model: modelId(), ...samplingSettings() });
   const version = navigation;
   saving = saving.then(() => api(url, options)).catch(error => {
     if (version === navigation) showError(error);
@@ -209,10 +257,12 @@ function controls() {
   provider.disabled = model.disabled = loading || Boolean(active);
   byId("selection").textContent = label(modelId());
   byId("hint").hidden = provider.value !== "Ollama";
+  byId("thinking-setting").hidden = provider.value !== "Ollama";
 }
 
 provider.onchange = () => {
   model.value = models[provider.value];
+  thinking.value = "";
   saveConnection();
   controls();
 };
@@ -299,11 +349,12 @@ form.onsubmit = async event => {
   message.focus();
   request.note.textContent = "Responding…";
   byId("status").textContent = "Waiting for reply";
-  if (pendingRetry && pendingRetry.body.temperature !== temperatureValue()) pendingRetry = null;
+  const sampling = samplingSettings();
+  if (pendingRetry && (pendingRetry.body.temperature !== sampling.temperature || pendingRetry.body.thinking !== sampling.thinking)) pendingRetry = null;
   const retry = pendingRetry?.body.message === user.content && pendingRetry.body.model === modelId() ? pendingRetry : null;
   const id = retry?.id || selected || crypto.randomUUID();
   const version = navigation;
-  const body = retry?.body || { temperature: temperatureValue(), model: modelId(), message: user.content, exchangeId: crypto.randomUUID() };
+  const body = retry?.body || { ...sampling, model: modelId(), message: user.content, exchangeId: crypto.randomUUID() };
   pendingRetry = null;
   showError(null);
   try {
