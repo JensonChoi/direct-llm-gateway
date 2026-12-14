@@ -79,9 +79,53 @@ async function refresh() {
   }));
 }
 
+const number = new Intl.NumberFormat("en");
+const tokens = value => number.format(value) + (value === 1 ? " token" : " tokens");
+const installed = byId("installed");
+const tagOrder = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
+const inventoryStatus = byId("inventory-status");
+let inventoryRequest;
+
+async function refreshModels() {
+  inventoryRequest?.abort();
+  installed.hidden = true;
+  installed.replaceChildren();
+  byId("inventory").hidden = provider.value !== "Ollama";
+  if (byId("connection").hidden || provider.value !== "Ollama" || loading) return;
+
+  inventoryRequest = new AbortController();
+  const { signal } = inventoryRequest;
+  inventoryStatus.textContent = "Checking installed models…";
+  try {
+    const response = await api("/api/ollama/models", { signal });
+    const { models } = await response.json();
+    if (signal.aborted) return;
+    inventoryStatus.textContent = models.length ? "" : "No models installed in Ollama.";
+    models.sort((a, b) => tagOrder.compare(a.name, b.name));
+    for (const { name, loaded, contextLength } of models) {
+      const status = loaded === null ? "Status unknown" : loaded ? "Loaded" : "Not loaded";
+      const allocation = contextLength ? " · " + tokens(contextLength) : "";
+      installed.add(new Option(name + " · " + status + allocation, name));
+    }
+    installed.size = Math.max(2, Math.min(5, models.length));
+    installed.value = model.value;
+    installed.hidden = !models.length;
+  } catch {
+    if (!signal.aborted) inventoryStatus.textContent = "Couldn’t list models. Check the Ollama connection and refresh.";
+  }
+}
+
+byId("refresh-models").onclick = refreshModels;
+installed.onchange = () => {
+  models.Ollama = model.value = installed.value;
+  controls();
+  saveConnection();
+};
+
 function tab(connection) {
   byId("connection").hidden = !connection;
   byId("chat-panel").hidden = connection;
+  refreshModels();
   for (const button of document.querySelectorAll('[role="tab"]')) {
     const chosen = button.id === (connection ? "connection-tab" : "chat-tab");
     button.setAttribute("aria-selected", String(chosen));
@@ -115,8 +159,6 @@ function budgetDetails(budget) {
     section.textContent = "Historical budget information is unavailable";
     return section;
   }
-  const number = new Intl.NumberFormat("en");
-  const tokens = value => number.format(value) + (value === 1 ? " token" : " tokens");
   let source = { loaded: "Loaded Ollama allocation", "per-model": "Per-model setting", default: "Default fallback" }[budget.source];
   if (budget.loadedAllocation !== undefined) source += " (caps a loaded Ollama allocation of " + tokens(budget.loadedAllocation) + ")";
   const figures = document.createElement("dl");
@@ -228,6 +270,7 @@ async function openChat(id) {
       }
     }
     loading = false;
+    if (!byId("connection").hidden) refreshModels();
   } catch (error) {
     if (navigation === version) showError(error);
   } finally {
@@ -254,7 +297,7 @@ function controls() {
   byId("delete-chat").hidden = !selected;
   byId("delete-chat").disabled = loading || Boolean(active);
   byId("stop").hidden = !active;
-  provider.disabled = model.disabled = loading || Boolean(active);
+  installed.disabled = provider.disabled = model.disabled = loading || Boolean(active);
   byId("selection").textContent = label(modelId());
   byId("hint").hidden = provider.value !== "Ollama";
   byId("thinking-setting").hidden = provider.value !== "Ollama";
@@ -262,12 +305,14 @@ function controls() {
 
 provider.onchange = () => {
   model.value = models[provider.value];
+  refreshModels();
   thinking.value = "";
   saveConnection();
   controls();
 };
 model.oninput = () => {
   models[provider.value] = model.value;
+  installed.value = model.value;
   controls();
 };
 model.onchange = saveConnection;

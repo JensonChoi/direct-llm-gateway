@@ -12,7 +12,9 @@ Use Node.js 24 or newer and npm. For a cloud route, copy `.env.example` to `.env
 npm ci && npm start
 ```
 
-Open the printed URL (default `http://127.0.0.1:3000/`) for the chat interface. On the **Model settings** tab, choose Ollama and enter a model ID from `ollama list`. Return to **Chat** to send a message. Replies stream into the transcript. **Stop** keeps the partial reply, and **New chat** opens an empty composer. Only completed exchanges from the selected chat are sent as context.
+Open the printed URL (default `http://127.0.0.1:3000/`) for the chat interface. On the **Model settings** tab, choose Ollama and select an exact tag from **Installed models**. You can also type a **Model ID** if you use a custom endpoint or discovery fails. Return to **Chat** to send a message. Replies stream into the transcript. **Stop** keeps the partial reply, and **New chat** opens an empty composer. Only completed exchanges from the selected chat are sent as context.
+
+Opening Ollama settings or choosing **Refresh** checks which models are installed and loaded. Loaded models show their allocated context in tokens when available. **Status unknown** means Ollama did not return running-model information. Checking the list and choosing a tag never load a model or generate a reply. Changing the tag keeps your draft, temperature, and Thinking preference. Existing chats save the selection immediately. New chats save it on the first send.
 
 Set **Temperature** between 0 and 2 to adjust how predictable the output is. Lower values favor likely wording and higher values encourage variety. A blank field uses the model default. Each conversation saves its own temperature. Direct requests accept an optional top-level field such as `"temperature": 0.2`. Some models restrict custom temperatures.
 

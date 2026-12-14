@@ -27,9 +27,17 @@
         <h2>Model settings</h2>
         <label for="provider">Provider</label>
         <select id="provider"><option>Ollama</option><option>OpenAI</option><option>Gemini</option></select>
+        <div id="inventory">
+          <div class="actions">
+            <label for="installed">Installed models</label>
+            <button type="button" id="refresh-models">Refresh</button>
+          </div>
+          <small id="inventory-status" role="status"></small>
+          <select id="installed" size="4" hidden></select>
+        </div>
         <label for="model">Model ID</label>
         <input id="model" value="gemma4:12b" autocomplete="off" spellcheck="false" aria-describedby="hint">
-        <p id="hint">Find installed models with <code>ollama list</code>.</p>
+        <p id="hint">You can also enter a model ID manually.</p>
         <fieldset id="sampling">
           <legend>Generation settings</legend>
           <p>Leave blank to use the model default. Some models restrict temperature.</p>

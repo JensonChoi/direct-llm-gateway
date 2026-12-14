@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { GatewayError, historyExchange, historyId, invalid, parseModel, parseSampling, parseRequest, record } from "./protocol.ts";
 import type { ChatRequest } from "./protocol.ts";
-import { callProvider, completion, contextWindow, providerHeaders, streamChoices } from "./providers.ts";
+import { callProvider, completion, contextWindow, ollamaModels, providerHeaders, streamChoices } from "./providers.ts";
 import type { Config } from "./providers.ts";
 import { History } from "./history.ts";
 
@@ -48,7 +48,8 @@ export function createGateway(config: Config, log = console.info) {
       return;
     }
     const route = /^\/api\/conversations(?:\/([^/]+)(?:(\/exchanges)(?:\/([^/]+)\/context)?)?)?$/.exec(req.url ?? "");
-    if (!route && (req.url !== "/v1/chat/completions" || req.method !== "POST")) {
+    const inventory = req.url === "/api/ollama/models";
+    if (!inventory && !route && (req.url !== "/v1/chat/completions" || req.method !== "POST")) {
       json(res, 404, { error: { code: "not_found", message: "Use POST /v1/chat/completions." } });
       return;
     }
@@ -57,6 +58,9 @@ export function createGateway(config: Config, log = console.info) {
     const upstream = new AbortController();
     let exchange: string | undefined;
     let timer: NodeJS.Timeout | undefined;
+    function startTimeout() {
+      timer = setTimeout(() => { timedOut = true; upstream.abort(); }, config.timeoutMs);
+    }
     let disconnected = false;
     let timedOut = false;
     let provider: string | null = null;
@@ -71,12 +75,20 @@ export function createGateway(config: Config, log = console.info) {
     try {
       let chat: ChatRequest;
       let conversation;
-      if (route) {
+      if (route || inventory) {
         if (req.headers.origin && req.headers.origin !== "http://" + req.headers.host) {
           throw new GatewayError(403, "origin_denied", "Use the gateway origin.");
         }
-        const id = route[1] && historyId(route[1]);
         res.setHeader("Cache-Control", "no-store");
+      }
+      if (inventory) {
+        if (req.method !== "GET") throw new GatewayError(405, "method_not_allowed", "Use GET to list Ollama models.");
+        provider = "ollama";
+        startTimeout();
+        return json(res, 200, await ollamaModels(config, upstream.signal));
+      }
+      if (route) {
+        const id = route[1] && historyId(route[1]);
         if (id && route[3]) {
           if (req.method !== "GET") throw new GatewayError(405, "method_not_allowed", "Use GET to inspect reply context.");
           return json(res, 200, history.context(id, historyId(route[3])));
@@ -112,7 +124,7 @@ export function createGateway(config: Config, log = console.info) {
       }
       provider = chat.provider;
       model = chat.id;
-      timer = setTimeout(() => { timedOut = true; upstream.abort(); }, config.timeoutMs);
+      startTimeout();
       const headers = providerHeaders(chat, config);
       let outputLimit;
       if (conversation && exchange) {
