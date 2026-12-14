@@ -32,7 +32,15 @@ async function ollamaList(config: Config, path: "tags" | "ps", signal: AbortSign
 async function runningModels(config: Config, signal: AbortSignal) {
   try {
     const models = await ollamaList(config, "ps", AbortSignal.any([signal, AbortSignal.timeout(1500)]));
-    return new Map(models.map(item => [item.name, item.contextLength]));
+    const running = new Map(models.map(item => [item.name, item.contextLength]));
+    // Fill only missing aliases so exact names win, even with an unknown allocation.
+    for (const { name, contextLength } of models) {
+      const tag = name.lastIndexOf(":");
+      if (tag > name.lastIndexOf("/") && !name.endsWith(":latest")) continue;
+      const alias = name.endsWith(":latest") ? name.slice(0, tag) : name + ":latest";
+      if (!running.has(alias)) running.set(alias, contextLength);
+    }
+    return running;
   } catch {
     signal.throwIfAborted();
     return null;
@@ -59,7 +67,7 @@ export async function contextWindow(chat: ChatRequest, config: Config, signal: A
     : { effectiveWindow: cap, source: "per-model" };
   if (chat.provider !== "ollama") return fallback;
   const running = await runningModels(config, signal);
-  const loadedAllocation = running?.get(chat.id) ?? running?.get(chat.id + ":latest");
+  const loadedAllocation = running?.get(chat.id);
   if (!loadedAllocation) return fallback;
   if (cap !== undefined && cap < loadedAllocation) return { ...fallback, loadedAllocation };
   return { effectiveWindow: loadedAllocation, source: "loaded" };

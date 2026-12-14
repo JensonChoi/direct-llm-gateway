@@ -339,6 +339,36 @@ test("Ollama inventory joins exact tags concurrently without credentials or gene
   await assert.rejects(stat(historyPath), { code: "ENOENT" });
 });
 
+test("Ollama matches omitted and latest tags both ways while preserving exact selections", async t => {
+  const names = ["gemma4:latest", "gemma4:12b", "localhost:5000/team/qwen", "both", "both:latest"];
+  const base = await listen(t, createServer(async (req, res) => {
+    if (req.url === "/api/tags") return res.end(JSON.stringify({ models: names.map(name => ({ name })) }));
+    if (req.url === "/api/ps") return res.end(JSON.stringify({ models: [
+      { name: "gemma4", context_length: 8192 },
+      { name: "localhost:5000/team/qwen:latest", context_length: 4096 },
+      { name: "both:latest", context_length: 2048 },
+      { name: "both" },
+    ] }));
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    assert.equal(body.model, "gemma4:latest");
+    assert.equal(body.max_tokens, 4096);
+    res.end(event({ choices: [{ delta: { content: "reply" } }] }) + "data: [DONE]\n\n");
+  }));
+  const { url } = await fixture(t, () => assert.fail(), { ollamaUrl: base + "/v1" });
+  const inventory = await fetch(new URL("/api/ollama/models", url));
+  assert.deepEqual(await inventory.json(), { models: [
+    { name: "gemma4:latest", loaded: true, contextLength: 8192 },
+    { name: "gemma4:12b", loaded: false, contextLength: null },
+    { name: "localhost:5000/team/qwen", loaded: true, contextLength: 4096 },
+    { name: "both", loaded: true, contextLength: null },
+    { name: "both:latest", loaded: true, contextLength: 2048 },
+  ] });
+  const reply = await submit(url, "alias", "alias-first", "hello", undefined, "ollama/gemma4:latest");
+  assert.match(await reply.text(), /\[DONE\]/);
+});
+
 test("Ollama inventory times out and cancels both stalled lookups", { timeout: 3000 }, async t => {
   const closed = Promise.withResolvers<void>();
   let count = 0;
