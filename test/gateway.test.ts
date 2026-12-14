@@ -386,7 +386,9 @@ test("Chromium refreshes Ollama status and saves keyboard and manual choices wit
   const base = await listen(t, createServer(async (req, res) => {
     if (req.url === "/api/tags") {
       if (state === "offline") return res.destroy();
-      const models = state === "empty" ? [] : [{ name: "qwen3.5:4b" }, { name: "qwen3.5:9b" }];
+      const models = state === "empty" ? [] : [
+        { name: "qwen3.5:9b" }, { name: "Qwen3.5:12b" }, { name: "qwen3.5:4b" }, { name: "small:latest" },
+      ];
       return res.end(JSON.stringify({ models }));
     }
     if (req.url === "/api/ps") {
@@ -418,8 +420,13 @@ test("Chromium refreshes Ollama status and saves keyboard and manual choices wit
   await page.fill("#message", "Start");
   await settings.click();
   await page.getByRole("option", { name: "qwen3.5:4b · Loaded · 4,096 tokens" }).waitFor();
+  assert.deepEqual(await picker.getByRole("option").allTextContents(), [
+    "qwen3.5:4b · Loaded · 4,096 tokens", "qwen3.5:9b · Not loaded",
+    "Qwen3.5:12b · Not loaded", "small:latest · Not loaded",
+  ]);
   assert.deepEqual(generated, []);
-  await picker.press("End");
+  await picker.press("Home");
+  await picker.press("ArrowDown");
   await send();
   assert.deepEqual(generated, ["qwen3.5:9b"]);
   await page.fill("#message", "Keep my draft");

@@ -82,6 +82,7 @@ async function refresh() {
 const number = new Intl.NumberFormat("en");
 const tokens = value => number.format(value) + (value === 1 ? " token" : " tokens");
 const installed = byId("installed");
+const tagOrder = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 const inventoryStatus = byId("inventory-status");
 let inventoryRequest;
 
@@ -100,6 +101,7 @@ async function refreshModels() {
     const { models } = await response.json();
     if (signal.aborted) return;
     inventoryStatus.textContent = models.length ? "" : "No models installed in Ollama.";
+    models.sort((a, b) => tagOrder.compare(a.name, b.name));
     for (const { name, loaded, contextLength } of models) {
       const status = loaded === null ? "Status unknown" : loaded ? "Loaded" : "Not loaded";
       const allocation = contextLength ? " · " + tokens(contextLength) : "";
