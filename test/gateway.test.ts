@@ -44,6 +44,7 @@ async function historyFile(t: TestContext) {
 async function fixture(t: TestContext, handler: RequestListener, overrides: Partial<Config> = {}, loaded: unknown[] = []) {
   const historyPath = overrides.historyPath ?? await historyFile(t);
   const base = await listen(t, createServer((req, res) => {
+    if (req.url === "/ollama/api/tags") return res.end(JSON.stringify({ models: [] }));
     if (req.url === "/ollama/api/ps") return res.end(JSON.stringify({ models: loaded }));
     handler(req, res);
   }));
@@ -306,6 +307,165 @@ function submit(url: string, id: string, exchangeId: string, message: string, si
     body: JSON.stringify({ model, exchangeId, message }), signal,
   });
 }
+
+test("Ollama inventory joins exact tags concurrently without credentials or generation", { timeout: 5000 }, async t => {
+  const calls: string[] = [];
+  const both = Promise.withResolvers<void>();
+  const base = await listen(t, createServer(async (req, res) => {
+    assert.equal(req.method, "GET");
+    assert.equal(req.headers.authorization, undefined);
+    assert.equal(req.headers["x-goog-api-key"], undefined);
+    calls.push(req.url!);
+    if (calls.length === 2) both.resolve();
+    await both.promise;
+    const models = req.url === "/local/api/tags"
+      ? [{ name: "qwen3.5:9b" }, { name: "qwen3.5:4b" }, { name: "other:latest" }]
+      : [{ model: "qwen3.5:4b", context_length: 4096 }, { name: "other:latest", context_length: 0 }];
+    res.end(JSON.stringify({ models }));
+  }));
+  const { url, historyPath } = await fixture(t, () => assert.fail(), { ollamaUrl: base + "/local/v1" });
+  const inventory = new URL("/api/ollama/models", url);
+  assert.equal((await fetch(inventory, { headers: { Origin: "http://other.test" } })).status, 403);
+  assert.equal((await fetch(inventory, { method: "POST" })).status, 405);
+  assert.deepEqual(calls, []);
+  const response = await fetch(inventory);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { models: [
+    { name: "qwen3.5:9b", loaded: false, contextLength: null },
+    { name: "qwen3.5:4b", loaded: true, contextLength: 4096 },
+    { name: "other:latest", loaded: true, contextLength: null },
+  ] });
+  assert.deepEqual(calls.sort(), ["/local/api/ps", "/local/api/tags"]);
+  await assert.rejects(stat(historyPath), { code: "ENOENT" });
+});
+
+test("Ollama inventory times out and cancels both stalled lookups", { timeout: 3000 }, async t => {
+  const closed = Promise.withResolvers<void>();
+  let count = 0;
+  const base = await listen(t, createServer((req, res) => {
+    res.once("close", () => {
+      if (++count === 2) closed.resolve();
+    });
+  }));
+  const { url } = await fixture(t, () => assert.fail(), { ollamaUrl: base, timeoutMs: 200 });
+  assert.equal((await fetch(new URL("/api/ollama/models", url))).status, 504);
+  await closed.promise;
+});
+
+test("Chromium cancels pending inventory when switching providers or chats", { timeout: 10000 }, async t => {
+  let started = Promise.withResolvers<void>();
+  let cancelled = Promise.withResolvers<void>();
+  const base = await listen(t, createServer((req, res) => {
+    if (req.url === "/api/ps") return res.end(JSON.stringify({ models: [] }));
+    res.once("close", cancelled.resolve);
+    started.resolve();
+  }));
+  const { url } = await fixture(t, () => assert.fail(), { ollamaUrl: base, timeoutMs: 15000 });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  await page.click("#connection-tab");
+  await started.promise;
+  await page.selectOption("#provider", "OpenAI");
+  await cancelled.promise;
+  assert.equal(await page.isVisible("#inventory"), false);
+
+  started = Promise.withResolvers<void>();
+  cancelled = Promise.withResolvers<void>();
+  await page.selectOption("#provider", "Ollama");
+  await started.promise;
+  await page.click("#reset");
+  await cancelled.promise;
+  assert.equal(await page.isVisible("#inventory"), false);
+});
+
+test("Chromium refreshes Ollama status and saves keyboard and manual choices with sampling intact", { timeout: 20000 }, async t => {
+  const generated: string[] = [];
+  let state = "loaded";
+  const base = await listen(t, createServer(async (req, res) => {
+    if (req.url === "/api/tags") {
+      if (state === "offline") return res.destroy();
+      const models = state === "empty" ? [] : [{ name: "qwen3.5:4b" }, { name: "qwen3.5:9b" }];
+      return res.end(JSON.stringify({ models }));
+    }
+    if (req.url === "/api/ps") {
+      if (state === "unknown") return res.writeHead(503).end();
+      const models = state === "loaded" ? [{ name: "qwen3.5:4b", context_length: 4096 }] : [];
+      return res.end(JSON.stringify({ models }));
+    }
+    assert.equal(req.url, "/v1/chat/completions");
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    generated.push(JSON.parse(Buffer.concat(chunks).toString()).model);
+    res.end(event({ choices: [{ delta: { content: "Hello" } }] }) + "data: [DONE]\n\n");
+  }));
+  const { url } = await fixture(t, () => assert.fail(), { ollamaUrl: base + "/v1" });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  const settings = page.getByRole("tab", { name: "Model settings" });
+  const picker = page.getByRole("listbox", { name: "Installed models" });
+  const refresh = page.getByRole("button", { name: "Refresh" });
+  const saved = (tag: string) => page.waitForResponse(response => response.request().method() === "PATCH"
+    && response.request().postDataJSON().model === "ollama/" + tag && response.ok());
+  async function send() {
+    await page.click("#chat-tab");
+    await page.click("#send");
+    await page.getByText("Reply complete", { exact: true }).waitFor();
+  }
+  await page.fill("#message", "Start");
+  await settings.click();
+  await page.getByRole("option", { name: "qwen3.5:4b · Loaded · 4,096 tokens" }).waitFor();
+  assert.deepEqual(generated, []);
+  await picker.press("End");
+  await send();
+  assert.deepEqual(generated, ["qwen3.5:9b"]);
+  await page.fill("#message", "Keep my draft");
+  await settings.click();
+  await page.fill("#temperature", "0.3");
+  await page.selectOption("#thinking", "disabled");
+  const selected = saved("qwen3.5:4b");
+  await picker.press("Home");
+  await selected;
+  for (const [next, label] of [["unloaded", "Not loaded"], ["unknown", "Status unknown"], ["loaded", "Loaded · 4,096 tokens"]]) {
+    state = next;
+    await refresh.click();
+    await page.getByRole("option", { name: "qwen3.5:4b · " + label }).waitFor();
+    assert.equal(await picker.inputValue(), "qwen3.5:4b");
+  }
+  await page.click("#chat-tab");
+  assert.equal(await page.inputValue("#message"), "Keep my draft");
+  await page.reload();
+  await settings.click();
+  await picker.waitFor();
+  assert.equal(await picker.inputValue(), "qwen3.5:4b");
+  assert.equal(await page.inputValue("#temperature"), "0.3");
+  assert.equal(await page.inputValue("#thinking"), "disabled");
+  await page.click("#chat-tab");
+  await page.fill("#message", "Next");
+  await send();
+  state = "empty";
+  await settings.click();
+  await page.getByText("No models installed in Ollama.").waitFor();
+  state = "offline";
+  await refresh.click();
+  await page.getByText(/Couldn’t list models/).waitFor();
+  await page.fill("#model", "custom/model:tag");
+  const manual = saved("custom/model:tag");
+  await page.press("#model", "Tab");
+  await manual;
+  state = "loaded";
+  await refresh.click();
+  await picker.waitFor();
+  assert.equal(await picker.inputValue(), "");
+  assert.equal(await page.inputValue("#model"), "custom/model:tag");
+  await page.click("#chat-tab");
+  await page.fill("#message", "Custom");
+  await send();
+  assert.deepEqual(generated, ["qwen3.5:9b", "qwen3.5:4b", "custom/model:tag"]);
+});
 
 test("Chromium saves Ollama thinking choices and sends them with later replies", async t => {
   const efforts: (string | undefined)[] = [];

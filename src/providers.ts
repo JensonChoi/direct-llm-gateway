@@ -11,6 +11,46 @@ export type ContextWindow = {
   effectiveWindow: number; source: "loaded" | "per-model" | "default"; loadedAllocation?: number;
 };
 
+async function ollamaList(config: Config, path: "tags" | "ps", signal: AbortSignal) {
+  const url = config.ollamaUrl.replace(/\/v1$/, "") + "/api/" + path;
+  const response = await fetch(url, { signal, redirect: "error" });
+  if (!response.ok) {
+    await response.body?.cancel();
+    badUpstream();
+  }
+  const { models } = record(await response.json());
+  if (!Array.isArray(models)) badUpstream();
+  return models.map(item => {
+    const { name, model, context_length: length } = record(item);
+    const tag = name ?? model;
+    if (typeof tag !== "string" || !tag.trim()) badUpstream();
+    const contextLength = typeof length === "number" && Number.isSafeInteger(length) && length > 0 ? length : null;
+    return { name: tag, contextLength };
+  });
+}
+
+async function runningModels(config: Config, signal: AbortSignal) {
+  try {
+    const models = await ollamaList(config, "ps", AbortSignal.any([signal, AbortSignal.timeout(1500)]));
+    return new Map(models.map(item => [item.name, item.contextLength]));
+  } catch {
+    signal.throwIfAborted();
+    return null;
+  }
+}
+
+export async function ollamaModels(config: Config, signal: AbortSignal) {
+  const [installed, running] = await Promise.all([
+    ollamaList(config, "tags", signal),
+    runningModels(config, signal),
+  ]);
+  return {
+    models: installed.map(({ name }) => ({
+      name, loaded: running?.has(name) ?? null, contextLength: running?.get(name) ?? null,
+    })),
+  };
+}
+
 export async function contextWindow(chat: ChatRequest, config: Config, signal: AbortSignal): Promise<ContextWindow> {
   const cap = config.contextLimits?.[chat.provider + "/" + chat.id];
   const defaultWindow = chat.provider === "ollama" ? 4096 : 16384;
@@ -18,23 +58,11 @@ export async function contextWindow(chat: ChatRequest, config: Config, signal: A
     ? { effectiveWindow: defaultWindow, source: "default" }
     : { effectiveWindow: cap, source: "per-model" };
   if (chat.provider !== "ollama") return fallback;
-  try {
-    const url = config.ollamaUrl.replace(/\/v1$/, "") + "/api/ps";
-    const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]), redirect: "error" });
-    if (response.ok) {
-      const { models } = await response.json();
-      const loaded = Array.isArray(models) && models.find(({ name, model }) =>
-        [name, model].some(id => id === chat.id || id === chat.id + ":latest"));
-      if (Number.isSafeInteger(loaded?.context_length) && loaded.context_length > 0) {
-        const loadedAllocation = loaded.context_length;
-        if (cap !== undefined && cap < loadedAllocation) return { ...fallback, loadedAllocation };
-        return { effectiveWindow: loadedAllocation, source: "loaded" };
-      }
-    } else await response.body?.cancel();
-  } catch {
-    signal.throwIfAborted();
-  }
-  return fallback;
+  const running = await runningModels(config, signal);
+  const loadedAllocation = running?.get(chat.id) ?? running?.get(chat.id + ":latest");
+  if (!loadedAllocation) return fallback;
+  if (cap !== undefined && cap < loadedAllocation) return { ...fallback, loadedAllocation };
+  return { effectiveWindow: loadedAllocation, source: "loaded" };
 }
 
 export function geminiBody(messages: Message[]) {

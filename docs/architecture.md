@@ -24,6 +24,14 @@ flowchart LR
 
 [main.ts](../src/main.ts) binds to `127.0.0.1` on `PORT` (default `3000`). It sets the upstream deadline to 120 seconds. [server.ts](../src/server.ts) accepts configuration and a log function through `createGateway`. This lets the [HTTP tests](../test/gateway.test.ts) exercise the listener against loopback providers.
 
+## Ollama model discovery
+
+The same-origin `GET /api/ollama/models` route requests `/api/tags` and `/api/ps` concurrently from the configured Ollama base URL after stripping a trailing `/v1`. These read-only requests use the gateway deadline and disconnect signal. They send no cloud credentials, open no history database, and never invoke generation.
+
+The response is `{ models: [{ name, loaded, contextLength }] }` in installed order. Only exact tags match. If the running-model lookup fails or exceeds 1.5 seconds, `loaded` is `null` for every tag. The allocation is `null` whenever a positive integer context length is unavailable. If inventory fails, Model settings offers a retry and keeps manual entry available.
+
+The browser refreshes on opening Ollama settings and cancels pending discovery when leaving the tab, changing providers or opening another conversation. Selecting a tag uses the same settings save as editing Model ID.
+
 ## Browser chat history
 
 The browser stores the selected conversation ID in local storage. Transcripts and model settings live in SQLite, so another browser profile or a gateway on a different port can reopen the same chats when it uses the same database file. The gateway opens the database on the first history request and takes an exclusive lock. The default path is `~/.direct-llm-gateway/history.sqlite`, configurable with `CHAT_HISTORY_DB_PATH`.
