@@ -26,6 +26,17 @@ To permanently remove a saved conversation and its messages, open it, choose **D
 
 Reload to resume the last chat selected in that browser. To resume from a fresh browser profile or after restarting on another port, open the gateway URL and choose a title in the sidebar. On narrow screens, open **Chat history** first. The SQLite file holds the shared transcripts and per-chat model settings. Each browser origin remembers its own selection.
 
+### Retry or branch a chat
+
+- **Retry** resends the last message if its reply failed, stopped, or was interrupted. The previous attempt keeps its status and any partial text. The model receives the prompt once with eligible completed history.
+- **Retry in branch** opens a copy through an older unsuccessful reply and immediately retries it there.
+- **Branch from here** opens a copy through the selected completed reply.
+- **Edit in branch** copies the history before the selected user message. Edit the prefilled message and choose **Send** when ready. Editing the first message starts with an empty transcript.
+
+The highlighted chat receives the next reply. A branch appears as **Branch · Original title** and starts with the current model, Temperature, and Thinking settings. You can continue, change settings, or delete either chat independently. **View context sent** stays available for copied replies that had a saved dispatch record.
+
+See the [saved chat API](docs/architecture.md#retry-and-branch-requests) for the request fields and branch modes.
+
 ### Context limits for saved chats
 
 The gateway keeps the full transcript in SQLite. When a request would exceed the selected model’s input budget, the browser shows **Summarizing earlier messages…** while that same model summarizes the oldest completed exchanges. The next reply uses the saved summary, recent pairs in their original wording, and your new message. Expand **View context sent** under a reply to see its ordered messages, effective window and source, input budget, and reply allowance. The estimated input before compaction and at dispatch shows why the gateway generated or reused a summary. These figures stay available after a model unloads, settings change, or the gateway restarts. Older dispatch records still show their messages with a notice that historical budget information is unavailable.

@@ -2,9 +2,17 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { GatewayError, parseSampling } from "./protocol.ts";
-import type { ChatRequest, Message, Sampling } from "./protocol.ts";
+import { GatewayError, parseModel, parseSampling } from "./protocol.ts";
+import type { ChatRequest, historyBranch, Message, Sampling } from "./protocol.ts";
 import type { ContextWindow } from "./providers.ts";
+
+const retryable = (status: unknown) => status === "failed" || status === "interrupted" || status === "stopped";
+
+function remap<T>(map: Map<T, T>, key: T): T {
+  const value = map.get(key);
+  if (value === undefined) throw new GatewayError(500, "storage_failure", "A context reference is missing from the branch.");
+  return value;
+}
 
 const missing = () => new GatewayError(404, "not_found", "Conversation was not found.");
 
@@ -181,7 +189,71 @@ export class History {
     });
   }
 
-  begin(id: string, exchange: string, chat: ChatRequest) {
+  branch(source: string, { conversationId: id, exchangeId, mode }: ReturnType<typeof historyBranch>) {
+    return this.access(db => {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const point = db.prepare("SELECT seq, status FROM exchanges WHERE conversation = ? AND id = ?").get(source, exchangeId);
+        if (!point) throw new GatewayError(404, "not_found", "Branch point was not found.");
+        if (db.prepare("SELECT 1 FROM exchanges WHERE conversation = ? AND status = 'active'").get(source)) {
+          throw new GatewayError(409, "conversation_busy", "Stop the current reply before branching.");
+        }
+        if ((mode === "after" && point.status !== "completed") || (mode === "retry" && !retryable(point.status))) {
+          throw new GatewayError(409, "invalid_branch", "The selected reply does not support this action.");
+        }
+        if (db.prepare("SELECT 1 FROM conversations WHERE id = ? UNION ALL SELECT 1 FROM deleted_conversations WHERE id = ?").get(id, id)) {
+          throw new GatewayError(409, "duplicate_conversation", "Choose a new conversation ID.");
+        }
+        const base = "Branch · " + db.prepare("SELECT title FROM conversations WHERE id = ?").get(source)!.title;
+        const titles = new Set(db.prepare("SELECT title FROM conversations").all().map(row => row.title));
+        let title = base;
+        for (let n = 2; titles.has(title); n++) title = base + " (" + n + ")";
+        db.prepare(`INSERT INTO conversations (id, title, model, sampling, activity)
+          SELECT ?, ?, model, sampling, (SELECT MAX(activity) + 1 FROM conversations)
+          FROM conversations WHERE id = ?`).run(id, title, source);
+
+        const end = Number(point.seq) - (mode === "edit" ? 1 : 0);
+        const ids = new Map<string, string>();
+        const boundaries = new Map<number, number>();
+        const versions = new Map<number, number>();
+        const rows = db.prepare(`SELECT seq, id, model, user, assistant, status FROM exchanges
+          WHERE conversation = ? AND seq <= ? ORDER BY seq`).all(source, end);
+        const insert = db.prepare(`INSERT INTO exchanges (id, conversation, model, user, assistant, status)
+          VALUES (?, ?, ?, ?, ?, ?)`);
+        for (const row of rows) {
+          const fresh = crypto.randomUUID();
+          const result = insert.run(fresh, id, row.model, row.user, row.assistant, row.status);
+          ids.set(String(row.id), fresh);
+          boundaries.set(Number(row.seq), Number(result.lastInsertRowid));
+        }
+
+        // Coverage ends at the last summarized pair, even when a later turn triggered compaction.
+        const checkpoints = db.prepare(`SELECT version, boundary, content FROM summaries
+          WHERE conversation = ? AND boundary <= ? ORDER BY version`).all(source, end) as Summary[];
+        const checkpoint = db.prepare("INSERT INTO summaries (conversation, boundary, content) VALUES (?, ?, ?)");
+        for (const row of checkpoints) {
+          const result = checkpoint.run(id, remap(boundaries, row.boundary), row.content);
+          versions.set(row.version, Number(result.lastInsertRowid));
+        }
+        const contexts = db.prepare(`SELECT c.* FROM contexts c JOIN exchanges e ON e.id = c.exchange
+          WHERE e.conversation = ? AND e.seq <= ?`).all(source, end);
+        const dispatch = db.prepare("INSERT INTO contexts (exchange, version, sources, budget) VALUES (?, ?, ?, ?)");
+        for (const row of contexts) {
+          const sources: string[] = JSON.parse(String(row.sources));
+          const version = row.version === null ? null : remap(versions, Number(row.version));
+          dispatch.run(remap(ids, String(row.exchange)), version, JSON.stringify(sources.map(key => remap(ids, key))), row.budget);
+        }
+        const chat = this.read(id);
+        db.exec("COMMIT");
+        return chat;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
+  begin(id: string, exchange: string, chat: ChatRequest, retryOf?: string) {
     return this.access(db => {
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -193,6 +265,14 @@ export class History {
           throw new GatewayError(409, "conversation_busy", "A reply is already in progress in this chat.");
         }
         const user = chat.messages[0];
+        if (retryOf) {
+          const latest = db.prepare(`SELECT e.id, e.status, e.user, c.model, c.sampling FROM exchanges e
+            JOIN conversations c ON c.id = e.conversation WHERE c.id = ? ORDER BY e.seq DESC LIMIT 1`).get(id);
+          if (latest?.id !== retryOf || latest.user !== user.content || !retryable(latest.status)) {
+            throw new GatewayError(409, "invalid_retry", "Retry requires the last unsuccessful reply and its original message.");
+          }
+          chat = { ...chat, ...parseModel(latest.model), sampling: parseSampling(JSON.parse(String(latest.sampling))) };
+        }
         const model = chat.provider + "/" + chat.id;
         const title = Array.from(user.content.trim().replace(/\s+/g, " ")).slice(0, 60).join("");
         db.prepare(`INSERT INTO conversations (id, title, model, sampling, activity)
@@ -200,6 +280,7 @@ export class History {
           ON CONFLICT(id) DO UPDATE SET model = excluded.model, sampling = excluded.sampling, activity = excluded.activity`).run(id, title, model, JSON.stringify(chat.sampling));
         db.prepare("INSERT INTO exchanges (id, conversation, model, user) VALUES (?, ?, ?, ?)").run(exchange, id, model, user.content);
         db.exec("COMMIT");
+        return chat;
       } catch (error) {
         db.exec("ROLLBACK");
         throw error;

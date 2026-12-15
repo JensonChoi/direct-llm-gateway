@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
-import { GatewayError, historyExchange, historyId, invalid, parseModel, parseSampling, parseRequest, record } from "./protocol.ts";
+import { GatewayError, historyBranch, historyExchange, historyId, invalid, parseModel, parseSampling, parseRequest, record } from "./protocol.ts";
 import type { ChatRequest } from "./protocol.ts";
 import { callProvider, completion, contextWindow, ollamaModels, providerHeaders, streamChoices } from "./providers.ts";
 import type { Config } from "./providers.ts";
@@ -47,7 +47,7 @@ export function createGateway(config: Config, log = console.info) {
       }
       return;
     }
-    const route = /^\/api\/conversations(?:\/([^/]+)(?:(\/exchanges)(?:\/([^/]+)\/context)?)?)?$/.exec(req.url ?? "");
+    const route = /^\/api\/conversations(?:\/([^/]+)(\/branches|\/exchanges(?:\/([^/]+)\/context)?)?)?$/.exec(req.url ?? "");
     const inventory = req.url === "/api/ollama/models";
     if (!inventory && !route && (req.url !== "/v1/chat/completions" || req.method !== "POST")) {
       json(res, 404, { error: { code: "not_found", message: "Use POST /v1/chat/completions." } });
@@ -112,10 +112,12 @@ export function createGateway(config: Config, log = console.info) {
           history.configure(id, route.provider + "/" + route.id, parseSampling(input));
           return json(res, 200, { saved: true });
         }
+        if (route[2] === "/branches") {
+          return json(res, 201, history.branch(id, historyBranch(input)));
+        }
         const submission = historyExchange(input);
-        chat = submission.chat;
         conversation = id;
-        history.begin(id, submission.exchangeId, chat);
+        chat = history.begin(id, submission.exchangeId, submission.chat, submission.retryOf);
         exchange = submission.exchangeId;
         res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
         res.write(": saved\n\n");

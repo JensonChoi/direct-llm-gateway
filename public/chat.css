@@ -30,6 +30,8 @@ article { padding: 14px 16px; margin-bottom: 12px; overflow-wrap: anywhere; }
 article.user { background: #e7eee1; border-radius: 12px; }
 article h2 { font-size: 13px; margin-bottom: 7px; }
 article p { white-space: pre-wrap; line-height: 1.6; }
+article button { margin-top: 10px; padding: 6px 10px; font-size: 13px; color: #28553e; background: transparent; }
+article button:hover:enabled { background: #dae8d4; border-color: #638768; }
 article small { display: block; margin-top: 8px; }
 form { padding: 14px; }
 textarea { width: 100%; resize: vertical; max-height: 25vh; padding: 5px; border: 0; background: transparent; }

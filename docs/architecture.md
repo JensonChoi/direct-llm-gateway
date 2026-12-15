@@ -40,10 +40,27 @@ The browser stores the selected conversation ID in local storage. Transcripts an
 | --- | --- |
 | `GET /api/conversations` | List conversations by most recent message activity. |
 | `GET /api/conversations/{id}` | Read model settings and exchanges in transcript order. |
-| `PATCH /api/conversations/{id}` | Save the provider-prefixed model and optional temperature. |
-| `POST /api/conversations/{id}/exchanges` | Submit a message, model, stable exchange ID, and optional temperature. The first send creates the chat. |
+| `PATCH /api/conversations/{id}` | Save the provider-prefixed model and optional temperature and Thinking settings. |
+| `POST /api/conversations/{id}/exchanges` | Submit `message`, `model`, `exchangeId` and optionally `temperature`, `thinking` and `retryOf`. The first regular send creates the chat. |
+| `POST /api/conversations/{id}/branches` | Create an independent snapshot and return the saved conversation with HTTP 201. |
 | `GET /api/conversations/{id}/exchanges/{exchange}/context` | Return `{ messages, budget }` for this reply in dispatch order. Older records return `budget: null`. Missing or unrecorded contexts return HTTP 404. |
 | `DELETE /api/conversations/{id}` | Delete the chat and its exchanges in one transaction. Retain its ID to prevent a stale tab from recreating it. |
+
+### Retry and branch requests
+
+Use same-origin requests with `Content-Type: application/json`. To retry, submit a fresh `exchangeId` and set `retryOf` to the final exchange ID in that chat. The gateway checks the ID, exact message text and status (`failed`, `stopped` or `interrupted`) in the transaction that reserves the new exchange. It uses the chat’s saved model and sampling settings. The original attempt stays visible and contributes no messages to the new request. A stale or mismatched retry returns HTTP 409. After Stop, the browser reads the saved transcript until the active exchange settles. When an acknowledgement is lost, resubmitting the same request reuses its original IDs so a duplicate can reopen the saved result.
+
+To branch, post a body such as `{"conversationId":"new-chat","exchangeId":"source-turn","mode":"after"}` to the source chat’s `/branches` route. The destination ID must be unused, including by deleted chats.
+
+| Mode | Last exchange copied | Browser action after creation |
+| --- | --- | --- |
+| `after` | Selected completed exchange | Focus the empty composer. |
+| `edit` | Exchange before the selected prompt, if any | Prefill the selected prompt and wait for Send. |
+| `retry` | Selected unsuccessful exchange | Submit a separate retry using the last copied exchange ID. |
+
+The branch request itself makes no provider call. One SQLite transaction copies the current settings and the transcript prefix with fresh IDs, including historical models, statuses and partial replies. A checkpoint qualifies when its last covered exchange is inside the prefix, even if a later message triggered summarization. The transaction remaps sequence boundaries, summary versions and ordered context source IDs while preserving historical budgets. A missing reference rolls back the copy. Neither chat depends on the other for subsequent dispatch, context inspection or deletion.
+
+### Saved exchange dispatch
 
 On submission, the gateway starts a transaction, reserves the active exchange, and records the new user message and model. A duplicate exchange ID or a second send while a reply is active returns HTTP 409. The gateway commits before acknowledging the send with the SSE comment `: saved`. Before dispatch it loads the latest versioned summary and completed exchanges beyond its sequence boundary. Earlier databases acquire the summary and context tables on open.
 
@@ -130,6 +147,8 @@ For direct streams, the server commits HTTP 200 when it has the first choice to 
 | Condition before response headers are sent | Client HTTP status and error code |
 | --- | --- |
 | Unknown endpoint or missing conversation | 404 `not_found` |
+| Missing branch point | 404 `not_found` |
+| Active chat, reused destination or exchange ID, incompatible reply status or stale retry | 409 `conversation_busy`, `duplicate_conversation`, `duplicate_exchange`, `invalid_branch` or `invalid_retry` |
 | Unsupported history operation | 405 `method_not_allowed` |
 | History storage failure | 500 `storage_failure` |
 | Malformed JSON, invalid chat fields or invalid Gemini conversation order | 400 `invalid_request` |
