@@ -28,7 +28,8 @@ function samplingSettings() {
 const endpoint = "/api/conversations";
 const selectionKey = "direct.selectedChat";
 let active = null;
-let pendingRetry = null;
+let pendingSubmission = null;
+let branching = false;
 let selected = null;
 let navigation = 0;
 let listing = 0;
@@ -70,6 +71,7 @@ async function refresh() {
   byId("chats").replaceChildren(...chats.map(chat => {
     const button = document.createElement("button");
     button.textContent = chat.title;
+    button.disabled = branching;
     if (chat.id === selected) {
       button.setAttribute("aria-current", "page");
       byId("title").textContent = chat.title;
@@ -213,6 +215,60 @@ function contextButton(reply, id, exchange) {
   };
 }
 
+function action(turn, name, run) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = name;
+  button.onclick = run;
+  turn.note.parentElement.append(button);
+  return button;
+}
+
+function replyAction(reply, item, latest, attempts = []) {
+  if (item.status === "completed") {
+    action(reply, "Branch from here", () => branch(item, "after"));
+  } else if (item.status !== "active") {
+    const button = action(reply, "", () => {
+      if (button.dataset.retry === "latest") send(item.user, attempts);
+      else branch(item, "retry");
+    });
+    button.dataset.retry = latest ? "latest" : "older";
+    button.textContent = latest ? "Retry" : "Retry in branch";
+  }
+}
+
+async function branch(item, mode) {
+  if (loading || active) return;
+  branching = loading = true;
+  controls();
+  showError(null);
+  try {
+    await saving;
+    const response = await api(endpoint + "/" + selected + "/branches", jsonRequest("POST", {
+      conversationId: crypto.randomUUID(), exchangeId: item.id, mode,
+    }));
+    const chat = await response.json();
+    navigation++;
+    pendingSubmission = null;
+    remember(chat.id);
+    tab(false);
+    byId("toggle").setAttribute("aria-expanded", "false");
+    byId("title").textContent = chat.title;
+    byId("status").textContent = "";
+    const attempts = renderChat(chat);
+    message.value = mode === "edit" ? item.user : "";
+    const version = navigation;
+    refresh().catch(error => { if (navigation === version) showError(error); });
+    if (mode === "retry") send(item.user, attempts);
+  } catch (error) {
+    showError(error);
+  } finally {
+    branching = loading = false;
+    controls();
+    message.focus();
+  }
+}
+
 function renderChat(chat) {
   temperature.value = chat.sampling?.temperature ?? "";
   thinking.value = { true: "enabled", false: "disabled" }[chat.sampling?.thinking] ?? "";
@@ -220,22 +276,67 @@ function renderChat(chat) {
   provider.value = names[chat.model.slice(0, slash)];
   models[provider.value] = model.value = chat.model.slice(slash + 1);
   transcript.replaceChildren();
-  for (const item of chat.exchanges) {
-    turn("user", "You", item.user);
-    const reply = turn("assistant", label(item.model), item.assistant);
-    reply.note.textContent = { active: "Reply in progress", stopped: "Stopped", failed: "Failed", interrupted: "Interrupted" }[item.status] || "";
-    if (item.hasContext) contextButton(reply, chat.id, item.id);
-    else if (item.status !== "active") {
-      const unavailable = document.createElement("small");
-      unavailable.textContent = "Context unavailable";
-      reply.note.after(unavailable);
+  let attempts = [];
+  for (const [index, item] of chat.exchanges.entries()) {
+    if (!item.retryOf || item.retryOf !== attempts.at(-1)?.id) {
+      attempts = [];
+      const user = turn("user", "You", item.user);
+      action(user, "Edit in branch", () => branch(item, "edit"));
     }
+    attempts.push(item);
+    const next = chat.exchanges[index + 1];
+    if (next?.retryOf === item.id) continue;
+    const reply = savedReply(chat.id, item, transcript);
+    replyAction(reply, item, !next, attempts);
+    previousAttempts(reply, chat.id, attempts.slice(0, -1));
+  }
+  transcript.scrollTop = transcript.scrollHeight;
+  return attempts;
+}
+
+const replyNotes = { active: "Reply in progress", stopped: "Stopped", failed: "Failed", interrupted: "Interrupted", completed: "" };
+
+function savedReply(id, item, parent) {
+  const reply = turn(parent === transcript ? "assistant" : "attempt", label(item.model), item.assistant, parent);
+  reply.note.textContent = replyNotes[item.status];
+  if (item.hasContext) contextButton(reply, id, item.id);
+  else if (item.status !== "active") {
+    const unavailable = document.createElement("small");
+    unavailable.textContent = "Context unavailable";
+    reply.note.after(unavailable);
+  }
+  return reply;
+}
+
+function previousAttempts(reply, id, attempts) {
+  if (!attempts.length) return;
+  const details = document.createElement("details");
+  details.className = "attempts";
+  const summary = document.createElement("summary");
+  summary.textContent = "Previous attempts (" + attempts.length + ")";
+  details.append(summary);
+  for (const item of attempts) {
+    const previous = savedReply(id, item, details);
+    action(previous, "Retry in branch", () => branch(item, "retry"));
+  }
+  reply.note.parentElement.append(details);
+}
+
+// A reload, another tab or a pending cancellation may still own the stream.
+async function loadTranscript(id, version) {
+  while (navigation === version) {
+    const chat = await (await api(endpoint + "/" + id)).json();
+    if (navigation !== version) return;
+    renderChat(chat);
+    controls();
+    if (chat.exchanges.at(-1)?.status !== "active") return chat;
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
 }
 
 async function openChat(id) {
   const version = ++navigation;
-  pendingRetry = null;
+  pendingSubmission = null;
   active?.controller.abort();
   active = null;
   loading = true;
@@ -256,19 +357,8 @@ async function openChat(id) {
     await saving;
     await refresh();
     if (navigation !== version) return;
-    if (id) {
-      let chat = await (await api(endpoint + "/" + id)).json();
-      if (navigation !== version) return;
-      renderChat(chat);
-      // A different tab may own this stream, or a reload may still be cancelling it.
-      while (chat.exchanges.at(-1)?.status === "active") {
-        await new Promise(resolve => setTimeout(resolve, 500));
-        if (navigation !== version) return;
-        chat = await (await api(endpoint + "/" + id)).json();
-        if (navigation !== version) return;
-        renderChat(chat);
-      }
-    }
+    if (id) await loadTranscript(id, version);
+    if (navigation !== version) return;
     loading = false;
     if (!byId("connection").hidden) refreshModels();
   } catch (error) {
@@ -292,11 +382,16 @@ function saveConnection() {
 }
 
 function controls() {
+  byId("reset").disabled = branching;
+  for (const button of byId("chats").children) button.disabled = branching;
+  for (const button of transcript.querySelectorAll("button")) {
+    button.disabled = loading || Boolean(active) || !temperature.validity.valid || !model.value.trim();
+  }
   byId("sampling").disabled = loading || Boolean(active);
   byId("send").disabled = !temperature.validity.valid || loading || Boolean(active) || !message.value.trim() || !model.value.trim();
   byId("delete-chat").hidden = !selected;
   byId("delete-chat").disabled = loading || Boolean(active);
-  byId("stop").hidden = !active;
+  byId("stop").hidden = !active || active.stopping;
   installed.disabled = provider.disabled = model.disabled = loading || Boolean(active);
   byId("selection").textContent = label(modelId());
   byId("hint").hidden = provider.value !== "Ollama";
@@ -324,7 +419,7 @@ message.onkeydown = event => {
   }
 };
 
-function turn(role, label, text) {
+function turn(role, label, text, parent = transcript) {
   const article = document.createElement("article");
   article.className = role;
   const title = document.createElement("h2");
@@ -333,8 +428,8 @@ function turn(role, label, text) {
   body.textContent = text;
   const note = document.createElement("small");
   article.append(title, body, note);
-  transcript.append(article);
-  transcript.scrollTop = transcript.scrollHeight;
+  parent.append(article);
+  if (parent === transcript) transcript.scrollTop = transcript.scrollHeight;
   return { body, note };
 }
 
@@ -378,29 +473,37 @@ function finish(request, note) {
   controls();
 }
 
-form.onsubmit = async event => {
+form.onsubmit = event => {
   event.preventDefault();
   if (byId("send").disabled) return;
-  const user = { role: "user", content: message.value };
+  send(message.value);
+};
+
+async function send(content, attempts = []) {
+  const retryOf = attempts.at(-1)?.id;
   empty.remove();
-  turn("user", "You", user.content);
+  // Keep the original prompt and its edit point, even after several retries.
+  if (retryOf) transcript.lastElementChild.remove();
+  const prompt = retryOf ? null : turn("user", "You", content);
   const request = {
     ...turn("assistant", provider.value + " · " + model.value.trim(), ""),
     controller: new AbortController(),
   };
+  previousAttempts(request, selected, attempts);
   active = request;
-  message.value = "";
+  if (!retryOf || message.value === content) message.value = "";
   controls();
   message.focus();
   request.note.textContent = "Responding…";
   byId("status").textContent = "Waiting for reply";
   const sampling = samplingSettings();
-  if (pendingRetry && (pendingRetry.body.temperature !== sampling.temperature || pendingRetry.body.thinking !== sampling.thinking)) pendingRetry = null;
-  const retry = pendingRetry?.body.message === user.content && pendingRetry.body.model === modelId() ? pendingRetry : null;
-  const id = retry?.id || selected || crypto.randomUUID();
+  if (pendingSubmission && (pendingSubmission.body.temperature !== sampling.temperature || pendingSubmission.body.thinking !== sampling.thinking)) pendingSubmission = null;
+  const recovery = pendingSubmission?.body.message === content && pendingSubmission.body.retryOf === retryOf
+    && pendingSubmission.body.model === modelId() ? pendingSubmission : null;
+  const id = recovery?.id || selected || crypto.randomUUID();
   const version = navigation;
-  const body = retry?.body || { ...sampling, model: modelId(), message: user.content, exchangeId: crypto.randomUUID() };
-  pendingRetry = null;
+  const body = recovery?.body || { ...sampling, model: modelId(), message: content, retryOf, exchangeId: crypto.randomUUID() };
+  pendingSubmission = null;
   showError(null);
   try {
     await saving;
@@ -412,27 +515,67 @@ form.onsubmit = async event => {
     refresh().catch(error => { if (navigation === version) showError(error); });
     request.chatId = id;
     request.exchangeId = body.exchangeId;
+    if (request.stopping) request.controller.abort();
+    request.controller.signal.throwIfAborted();
     await readReply(response, request);
-    if (request === active) finish(request, "");
+    if (request !== active) return;
+    const previous = transcript.querySelector('[data-retry="latest"]');
+    if (previous) {
+      previous.dataset.retry = "older";
+      previous.textContent = "Retry in branch";
+    }
+    const item = { user: content, id: body.exchangeId, status: "completed" };
+    if (prompt) action(prompt, "Edit in branch", () => branch(item, "edit"));
+    replyAction(request, item, true);
+    finish(request, "");
   } catch (error) {
     if (request !== active) return;
-    if (error.cause === "duplicate_exchange") {
+    if (["duplicate_exchange", "invalid_retry", "conversation_busy"].includes(error.cause)) {
       await openChat(id);
       return;
     }
-    // A lost response can hide a committed exchange. Reuse its IDs on resubmission.
-    if (error instanceof TypeError) pendingRetry = { id, body };
-    if (!message.value) message.value = user.content;
+    // A lost acknowledgement can hide a committed exchange. Reuse its IDs on resubmission.
+    if (!request.chatId && error instanceof TypeError) pendingSubmission = { id, body };
+    if (request.chatId || retryOf) {
+      try {
+        const chat = await loadTranscript(id, version);
+        if (request !== active) return;
+        const last = chat.exchanges.at(-1);
+        if (!request.chatId && last?.id === retryOf) {
+          finish(request, error.message);
+          showError(error);
+          return;
+        }
+        const saved = chat.exchanges.find(item => item.id === body.exchangeId);
+        if (saved) pendingSubmission = null;
+        if (saved && (request.stopping || saved.status === "completed")) {
+          finish(request, replyNotes[saved.status]);
+          message.focus();
+          return;
+        }
+        if (last?.id === body.exchangeId) {
+          const detail = document.createElement("small");
+          detail.textContent = error.message;
+          transcript.lastElementChild.append(detail);
+        }
+      } catch (loadError) {
+        if (request !== active) return;
+        error = loadError;
+      }
+    }
+    if (!message.value) message.value = content;
     finish(request, error.message);
     showError(error);
   }
-};
+}
 
 byId("stop").onclick = () => {
   if (!active) return;
-  active.controller.abort();
-  finish(active, "Stopped");
-  message.focus();
+  active.stopping = true;
+  active.note.textContent = "Stopping…";
+  controls();
+  // Wait for acknowledgement so we can reconcile the saved exchange, even on the first send.
+  if (active.chatId) active.controller.abort();
 };
 byId("delete-chat").onclick = async () => {
   const id = selected;

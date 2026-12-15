@@ -1162,3 +1162,313 @@ test("existing chats retain their turns and identify replies without dispatch re
   assert.deepEqual(recorded, { messages, budget: null });
   assert.deepEqual(await legacy.locator("details p").allTextContents(), messages.map(m => m.role + "\n" + m.content));
 });
+
+function savedPost(url: string, path: string, body: unknown) {
+  return fetch(new URL("/api/conversations/" + path, url), {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
+test("only the latest unsuccessful exchange can be retried once with its exact prompt and saved settings", async t => {
+  const calls: Message[][] = [];
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    calls.push(body.messages);
+    assert.equal(body.model, "m");
+    if (calls.length === 2) return res.end();
+    if (calls.length === 3) {
+      res.end(event({ choices: [{ delta: { content: "fragment" } }] }));
+      return;
+    }
+    res.end(event({ choices: [{ delta: { content: "answer" } }] }) + "data: [DONE]\n\n");
+  });
+  const retry = (exchangeId: string, retryOf: string, message = "again") =>
+    savedPost(url, "chat/exchanges", { model: "ollama/other", exchangeId, retryOf, message });
+  await (await submit(url, "chat", "one", "start")).text();
+  assert.equal((await retry("two", "one", "start")).status, 409);
+  assert.doesNotMatch(await (await submit(url, "chat", "two", "again")).text(), /\[DONE\]/);
+  assert.equal((await retry("three", "two", "changed")).status, 409);
+  assert.equal((await retry("two", "two")).status, 409);
+  assert.doesNotMatch(await (await retry("three", "two")).text(), /\[DONE\]/);
+  assert.equal((await retry("four", "two")).status, 409);
+  const attempts = await Promise.all([retry("four", "three"), retry("five", "three")]);
+  assert.deepEqual(attempts.map(r => r.status).sort(), [200, 409]);
+  assert.match(await attempts.find(r => r.ok)!.text(), /\[DONE\]/);
+  const chat = await (await fetch(new URL("/api/conversations/chat", url))).json();
+  assert.deepEqual(chat.exchanges.map((e: { status: string }) => e.status), ["completed", "failed", "interrupted", "completed"]);
+  const expected = [
+    { role: "user", content: "start" }, { role: "assistant", content: "answer" }, { role: "user", content: "again" },
+  ];
+  assert.deepEqual(calls.slice(1), [expected, expected, expected]);
+  const branch = (conversationId: string, exchangeId: string, mode: string) =>
+    savedPost(url, "chat/branches", { conversationId, exchangeId, mode });
+  const chain = await (await branch("chain", chat.exchanges.at(-1).id, "after")).json();
+  assert.equal(chain.exchanges[2].retryOf, chain.exchanges[1].id);
+  assert.equal(chain.exchanges[3].retryOf, chain.exchanges[2].id);
+  assert.equal((await fetch(new URL("/api/conversations/chain", url), { method: "DELETE" })).status, 204);
+  assert.equal((await branch("copy", "missing", "edit")).status, 404);
+  assert.equal((await branch("copy", "one", "unknown")).status, 400);
+  assert.equal((await branch("copy", "one", "retry")).status, 409);
+  assert.equal((await branch("copy", "two", "after")).status, 409);
+  const copy = await (await branch("copy", "two", "retry")).json();
+  assert.equal(copy.exchanges.length, 2);
+  assert.equal(copy.exchanges[1].status, "failed");
+  assert.notEqual(copy.exchanges[1].id, "two");
+  assert.equal((await branch("copy", "one", "edit")).status, 409);
+  assert.equal((await fetch(new URL("/api/conversations/copy", url), { method: "DELETE" })).status, 204);
+  assert.equal((await branch("copy", "one", "edit")).status, 409);
+  assert.deepEqual((await (await branch("empty", "one", "edit")).json()).exchanges, []);
+  assert.deepEqual(await (await fetch(new URL("/api/conversations/chat", url))).json(), chat);
+});
+
+test("Chromium retries a stopped reply in place and in a branch without dispatching partial or later text", { timeout: 15000 }, async t => {
+  const calls: Message[][] = [];
+  const cancelled = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    calls.push(body.messages);
+    if (calls.length === 2) {
+      res.once("close", () => cancelled.resolve());
+      res.write(event({ choices: [{ delta: { content: "partial" } }] }));
+      return;
+    }
+    res.write(event({ choices: [{ delta: { content: "answer " + calls.length } }] }));
+    if (calls.length === 3) await release.promise;
+    res.end("data: [DONE]\n\n");
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.goto(new URL("/", url).href);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.fill("#message", "start");
+  await page.click("#send");
+  await button("Branch from here").waitFor();
+  await page.fill("#message", "repeat");
+  await page.click("#send");
+  await page.getByText("partial", { exact: true }).waitFor();
+  assert.ok(await button("Branch from here").isDisabled());
+  const source = await page.evaluate(() => localStorage.getItem("direct.selectedChat"));
+  const sourceUrl = new URL("/api/conversations/" + source, url);
+  const active = await (await fetch(sourceUrl)).json();
+  assert.equal((await savedPost(url, source + "/branches", {
+    conversationId: "busy", exchangeId: active.exchanges[0].id, mode: "after",
+  })).status, 409);
+  await page.click("#stop");
+  await cancelled.promise;
+  await button("Retry").press("Enter");
+  const prompts = page.locator("article.user > p");
+  const previous = page.getByText("Previous attempts (1)", { exact: true });
+  try {
+    await page.getByText("answer 3").waitFor();
+    assert.deepEqual(await prompts.allTextContents(), ["start", "repeat"]);
+    assert.equal(await page.getByText("partial", { exact: true }).isVisible(), false);
+    await previous.press("Enter");
+    assert.ok(await button("Retry in branch").isDisabled());
+  } finally { release.resolve(); }
+  await page.getByText("Reply complete", { exact: true }).waitFor();
+  await page.reload();
+  await previous.waitFor();
+  assert.deepEqual(await prompts.allTextContents(), ["start", "repeat"]);
+  assert.equal(await page.getByText("partial", { exact: true }).isVisible(), false);
+  await previous.click();
+  const attempt = page.locator(".attempt");
+  await attempt.getByText("Stopped").waitFor();
+  await attempt.getByText("partial", { exact: true }).waitFor();
+  await attempt.getByText("View context sent").click();
+  await attempt.locator("details p").last().waitFor();
+  assert.deepEqual(await attempt.locator("details p").allTextContents(), ["user\nstart", "assistant\nanswer 1", "user\nrepeat"]);
+  const saved = await (await fetch(sourceUrl)).json();
+  assert.notEqual(saved.exchanges[1].id, saved.exchanges[2].id);
+  await button("Retry in branch").click();
+  await page.getByText("answer 4").waitFor();
+  assert.equal(await page.locator("#title").textContent(), "Branch · start");
+  assert.deepEqual(await prompts.allTextContents(), ["start", "repeat"]);
+  assert.deepEqual(await page.locator("article.assistant > p").allTextContents(), ["answer 1", "answer 4"]);
+  await previous.click();
+  await attempt.getByText("partial", { exact: true }).waitFor();
+  assert.deepEqual(await (await fetch(sourceUrl)).json(), saved);
+  const expected = [
+    { role: "user", content: "start" }, { role: "assistant", content: "answer 1" }, { role: "user", content: "repeat" },
+  ];
+  assert.deepEqual(calls.slice(1), [expected, expected, expected]);
+});
+
+test("Chromium branches across checkpoints and continues independent transcripts after restart", { timeout: 20000 }, async t => {
+  const historyPath = await historyFile(t);
+  const calls: Message[][] = [];
+  let summaries = 0;
+  const handler: RequestListener = async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    if (!body.stream) {
+      const content = "checkpoint " + ++summaries;
+      return res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }));
+    }
+    calls.push(body.messages);
+    const content = "reply " + calls.length + "x".repeat(80);
+    res.end(event({ choices: [{ delta: { content } }] }) + "data: [DONE]\n\n");
+  };
+  const settings = { historyPath, contextLimits: { "ollama/m": 1536 } };
+  const first = await fixture(t, handler, settings);
+  const prompts = Array.from({ length: 6 }, (_, i) => String(i + 1).repeat(115));
+  for (const [i, message] of prompts.entries()) {
+    await (await savedPost(first.url, "original/exchanges", {
+      exchangeId: "e" + i, model: "ollama/m", temperature: 0.3, thinking: false, message,
+    })).text();
+  }
+  assert.equal(summaries, 2);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const original = prompts[0].slice(0, 60);
+  const open = (name: string) => page.locator("#chats").getByRole("button", { name, exact: true }).click();
+  const send = async (text: string) => {
+    await page.fill("#message", text);
+    await page.click("#send");
+    await page.getByText("Reply complete", { exact: true }).waitFor();
+  };
+  const users = page.locator("article.user p");
+  await page.goto(new URL("/", first.url).href);
+  await open(original);
+  await page.getByText("Edit in branch").nth(1).click();
+  await page.locator("#chats [aria-current]").filter({ hasText: "Branch · " + original }).waitFor();
+  assert.equal(await page.inputValue("#message"), prompts[1]);
+  assert.ok(await page.locator("#message").evaluate(element => element === document.activeElement));
+  assert.deepEqual(await users.allTextContents(), [prompts[0]]);
+  assert.equal(calls.length, 6);
+  await send("edited");
+  assert.deepEqual(calls[6], [...calls[1].slice(0, 2), { role: "user", content: "edited" }]);
+  await page.reload();
+  await users.filter({ hasText: "edited" }).waitFor();
+  await new Promise<void>(resolve => first.gateway.close(() => resolve()));
+
+  const next = await fixture(t, handler, settings);
+  await page.goto(new URL("/", next.url).href);
+  await open("Branch · " + original);
+  await send("branch only");
+  assert.deepEqual(calls[7], [...calls[6], { role: "assistant", content: "reply 7" + "x".repeat(80) },
+    { role: "user", content: "branch only" }]);
+  await open(original);
+  await send("source only");
+  assert.deepEqual(calls[8], [...calls[5], { role: "assistant", content: "reply 6" + "x".repeat(80) },
+    { role: "user", content: "source only" }]);
+  await open("Branch · " + original);
+  await page.getByText("branch only", { exact: true }).waitFor();
+  page.once("dialog", dialog => dialog.accept());
+  await page.click("#delete-chat");
+  await page.getByText("Start a conversation").waitFor();
+  await open(original);
+  await page.getByText("source only", { exact: true }).waitFor();
+  const root = new URL("/api/conversations/original", next.url);
+  const context = await (await fetch(root + "/exchanges/e3/context")).json();
+  await page.getByText("Branch from here").nth(4).click();
+  await page.getByRole("heading", { name: "Branch · " + original }).waitFor();
+  assert.deepEqual(await users.allTextContents(), prompts.slice(0, 5));
+  const id = await page.evaluate(() => localStorage.getItem("direct.selectedChat"));
+  const copyUrl = new URL("/api/conversations/" + id, next.url);
+  const copy = await (await fetch(copyUrl)).json();
+  assert.deepEqual(copy.sampling, { temperature: 0.3, thinking: false });
+  assert.equal((await fetch(root, { method: "DELETE" })).status, 204);
+  assert.deepEqual(await (await fetch(copyUrl + "/exchanges/" + copy.exchanges[3].id + "/context")).json(), context);
+  await send("after deletion");
+  assert.deepEqual(calls[9], [...calls[5].slice(0, -1), { role: "user", content: "after deletion" }]);
+  assert.equal(summaries, 2);
+});
+
+test("a failed context copy rolls back the whole branch and leaves its destination available", async t => {
+  const first = await fixture(t, (_req, res) => res.end("data: [DONE]\n\n"));
+  await (await submit(first.url, "source", "point", "start")).text();
+  await new Promise<void>(resolve => first.gateway.close(() => resolve()));
+  const db = new DatabaseSync(first.historyPath);
+  db.exec(`CREATE TRIGGER reject_copy BEFORE INSERT ON contexts
+    BEGIN SELECT RAISE(ABORT, 'test copy failure'); END`);
+  db.close();
+  const { url } = await fixture(t, () => assert.fail("branch dispatched"), { historyPath: first.historyPath });
+  const root = new URL("/api/conversations", url);
+  const source = await (await fetch(root + "/source")).json();
+  const branch = (conversationId: string, mode: string) =>
+    savedPost(url, "source/branches", { conversationId, exchangeId: "point", mode });
+  assert.equal((await branch("copy", "after")).status, 500);
+  assert.equal((await fetch(root + "/copy")).status, 404);
+  assert.deepEqual(await (await fetch(root + "/source")).json(), source);
+  assert.equal((await (await branch("copy", "edit")).json()).title, "Branch · start");
+  assert.equal((await (await branch("another", "edit")).json()).title, "Branch · start (2)");
+});
+
+test("Chromium groups repeated retries but keeps identical manual sends and edit points distinct", { timeout: 15000 }, async t => {
+  let calls = 0;
+  const { url } = await fixture(t, (_req, res) => {
+    calls++;
+    if (calls === 1) return res.end();
+    res.write(event({ choices: [{ delta: { content: "reply " + calls } }] }));
+    res.end(calls === 2 ? "" : "data: [DONE]\n\n");
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  const prompts = page.locator("article.user > p");
+  await page.fill("#message", "same");
+  await page.click("#send");
+  await retry.click();
+  await page.getByText("Interrupted", { exact: true }).waitFor();
+  await retry.click();
+  await page.getByText("Reply complete", { exact: true }).waitFor();
+  await page.fill("#message", "same");
+  await page.click("#send");
+  await page.getByText("reply 4").waitFor();
+  await page.reload();
+  await page.getByText("Previous attempts (2)").click();
+  assert.deepEqual(await prompts.allTextContents(), ["same", "same"]);
+  assert.deepEqual(await page.locator("article.assistant > p").allTextContents(), ["reply 3", "reply 4"]);
+  assert.deepEqual(await page.locator(".attempt > small").allTextContents(), ["Failed", "Interrupted"]);
+  await page.getByText("Edit in branch").first().click();
+  await page.getByRole("heading", { name: "Branch · same" }).waitFor();
+  assert.equal(await prompts.count(), 0);
+  assert.equal(await page.inputValue("#message"), "same");
+  assert.equal(calls, 4);
+});
+
+test("Stop before acknowledgement announces the saved outcome when the provider already finished", { timeout: 15000 }, async t => {
+  let calls = 0;
+  const { url } = await fixture(t, (_req, res) => {
+    calls++;
+    if (calls > 1) res.write(event({ choices: [{ delta: { content: "fragment" } }] }));
+    res.end(calls === 3 ? "data: [DONE]\n\n" : "");
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  for (const outcome of ["Failed", "Interrupted", "Reply complete"]) {
+    const saved = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route("**/exchanges", async route => {
+      const response = await route.fetch();
+      saved.resolve();
+      await release.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await page.fill("#message", outcome);
+    await page.click("#send");
+    await saved.promise;
+    try {
+      await page.click("#stop");
+      assert.ok(await page.isDisabled("#send"));
+    } finally { release.resolve(); }
+    await page.locator("#message:focus").waitFor();
+    const reply = page.locator("article.assistant").last();
+    if (outcome === "Reply complete") await reply.getByText("Branch from here").waitFor();
+    else await reply.getByRole("button", { name: "Retry", exact: true }).waitFor();
+    assert.equal(await page.textContent("#status"), outcome);
+  }
+  assert.equal(calls, 3);
+});

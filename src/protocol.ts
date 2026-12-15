@@ -91,11 +91,18 @@ export function historyId(value: unknown): string {
   return value;
 }
 
+export function historyBranch(input: unknown) {
+  const { conversationId, exchangeId, mode } = record(input);
+  if (mode !== "after" && mode !== "edit" && mode !== "retry") invalid("Expected after, edit or retry branch mode.");
+  return { conversationId: historyId(conversationId), exchangeId: historyId(exchangeId), mode } as const;
+}
+
 export function historyExchange(input: unknown) {
-  const { exchangeId, model, message } = record(input);
+  const { exchangeId, model, message, retryOf } = record(input);
   if (typeof message !== "string" || !message.trim()) invalid("Expected a non-empty message.");
   return {
     exchangeId: historyId(exchangeId),
+    retryOf: retryOf === undefined ? undefined : historyId(retryOf),
     chat: parseRequest({ ...parseSampling(input), model, messages: [{ role: "user", content: message }], stream: true }),
   };
 }
