@@ -1204,6 +1204,10 @@ test("only the latest unsuccessful exchange can be retried once with its exact p
   assert.deepEqual(calls.slice(1), [expected, expected, expected]);
   const branch = (conversationId: string, exchangeId: string, mode: string) =>
     savedPost(url, "chat/branches", { conversationId, exchangeId, mode });
+  const chain = await (await branch("chain", chat.exchanges.at(-1).id, "after")).json();
+  assert.equal(chain.exchanges[2].retryOf, chain.exchanges[1].id);
+  assert.equal(chain.exchanges[3].retryOf, chain.exchanges[2].id);
+  assert.equal((await fetch(new URL("/api/conversations/chain", url), { method: "DELETE" })).status, 204);
   assert.equal((await branch("copy", "missing", "edit")).status, 404);
   assert.equal((await branch("copy", "one", "unknown")).status, 400);
   assert.equal((await branch("copy", "one", "retry")).status, 409);
@@ -1222,6 +1226,7 @@ test("only the latest unsuccessful exchange can be retried once with its exact p
 test("Chromium retries a stopped reply in place and in a branch without dispatching partial or later text", { timeout: 15000 }, async t => {
   const calls: Message[][] = [];
   const cancelled = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
   const { url } = await fixture(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -1232,7 +1237,9 @@ test("Chromium retries a stopped reply in place and in a branch without dispatch
       res.write(event({ choices: [{ delta: { content: "partial" } }] }));
       return;
     }
-    res.end(event({ choices: [{ delta: { content: "answer " + calls.length } }] }) + "data: [DONE]\n\n");
+    res.write(event({ choices: [{ delta: { content: "answer " + calls.length } }] }));
+    if (calls.length === 3) await release.promise;
+    res.end("data: [DONE]\n\n");
   });
   const browser = await chromium.launch();
   t.after(() => browser.close());
@@ -1255,16 +1262,36 @@ test("Chromium retries a stopped reply in place and in a branch without dispatch
   await page.click("#stop");
   await cancelled.promise;
   await button("Retry").press("Enter");
-  await page.getByText("answer 3").waitFor();
-  await page.locator("article").getByText("Stopped").waitFor();
-  await page.getByText("partial", { exact: true }).waitFor();
+  const prompts = page.locator("article.user > p");
+  const previous = page.getByText("Previous attempts (1)", { exact: true });
+  try {
+    await page.getByText("answer 3").waitFor();
+    assert.deepEqual(await prompts.allTextContents(), ["start", "repeat"]);
+    assert.equal(await page.getByText("partial", { exact: true }).isVisible(), false);
+    await previous.press("Enter");
+    assert.ok(await button("Retry in branch").isDisabled());
+  } finally { release.resolve(); }
+  await page.getByText("Reply complete", { exact: true }).waitFor();
+  await page.reload();
+  await previous.waitFor();
+  assert.deepEqual(await prompts.allTextContents(), ["start", "repeat"]);
+  assert.equal(await page.getByText("partial", { exact: true }).isVisible(), false);
+  await previous.click();
+  const attempt = page.locator(".attempt");
+  await attempt.getByText("Stopped").waitFor();
+  await attempt.getByText("partial", { exact: true }).waitFor();
+  await attempt.getByText("View context sent").click();
+  await attempt.locator("details p").last().waitFor();
+  assert.deepEqual(await attempt.locator("details p").allTextContents(), ["user\nstart", "assistant\nanswer 1", "user\nrepeat"]);
   const saved = await (await fetch(sourceUrl)).json();
   assert.notEqual(saved.exchanges[1].id, saved.exchanges[2].id);
   await button("Retry in branch").click();
   await page.getByText("answer 4").waitFor();
   assert.equal(await page.locator("#title").textContent(), "Branch · start");
-  assert.equal(await page.locator("article.assistant > p").count(), 3);
-  assert.deepEqual(await page.locator("article.assistant > p").allTextContents(), ["answer 1", "partial", "answer 4"]);
+  assert.deepEqual(await prompts.allTextContents(), ["start", "repeat"]);
+  assert.deepEqual(await page.locator("article.assistant > p").allTextContents(), ["answer 1", "answer 4"]);
+  await previous.click();
+  await attempt.getByText("partial", { exact: true }).waitFor();
   assert.deepEqual(await (await fetch(sourceUrl)).json(), saved);
   const expected = [
     { role: "user", content: "start" }, { role: "assistant", content: "answer 1" }, { role: "user", content: "repeat" },
@@ -1373,4 +1400,39 @@ test("a failed context copy rolls back the whole branch and leaves its destinati
   assert.deepEqual(await (await fetch(root + "/source")).json(), source);
   assert.equal((await (await branch("copy", "edit")).json()).title, "Branch · start");
   assert.equal((await (await branch("another", "edit")).json()).title, "Branch · start (2)");
+});
+
+test("Chromium groups repeated retries but keeps identical manual sends and edit points distinct", { timeout: 15000 }, async t => {
+  let calls = 0;
+  const { url } = await fixture(t, (_req, res) => {
+    calls++;
+    if (calls === 1) return res.end();
+    res.write(event({ choices: [{ delta: { content: "reply " + calls } }] }));
+    res.end(calls === 2 ? "" : "data: [DONE]\n\n");
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  const prompts = page.locator("article.user > p");
+  await page.fill("#message", "same");
+  await page.click("#send");
+  await retry.click();
+  await page.getByText("Interrupted", { exact: true }).waitFor();
+  await retry.click();
+  await page.getByText("Reply complete", { exact: true }).waitFor();
+  await page.fill("#message", "same");
+  await page.click("#send");
+  await page.getByText("reply 4").waitFor();
+  await page.reload();
+  await page.getByText("Previous attempts (2)").click();
+  assert.deepEqual(await prompts.allTextContents(), ["same", "same"]);
+  assert.deepEqual(await page.locator("article.assistant > p").allTextContents(), ["reply 3", "reply 4"]);
+  assert.deepEqual(await page.locator(".attempt > small").allTextContents(), ["Failed", "Interrupted"]);
+  await page.getByText("Edit in branch").first().click();
+  await page.getByRole("heading", { name: "Branch · same" }).waitFor();
+  assert.equal(await prompts.count(), 0);
+  assert.equal(await page.inputValue("#message"), "same");
+  assert.equal(calls, 4);
 });

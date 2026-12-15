@@ -73,3 +73,5 @@ article details p { border-left: 2px solid #cbd4c9; padding-left: 10px; margin-t
 article details dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; }
 article details dt { font-weight: 600; }
 article details dd { margin: 0; }
+article .attempt { margin: 10px 0 0; padding: 10px 12px; background: #eef1eb; border-radius: 8px; }
+article .attempt > p { border: 0; padding: 0; }

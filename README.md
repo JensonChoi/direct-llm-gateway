@@ -28,7 +28,7 @@ Reload to resume the last chat selected in that browser. To resume from a fresh 
 
 ### Retry or branch a chat
 
-- **Retry** resends the last message if its reply failed, stopped, or was interrupted. The previous attempt keeps its status and any partial text. The model receives the prompt once with eligible completed history.
+- **Retry** resends the last message if its reply failed, stopped, or was interrupted. The new reply replaces the old one under the same prompt. Expand **Previous attempts** to inspect earlier statuses, partial text, and saved context. The model receives the prompt once with eligible completed history.
 - **Retry in branch** opens a copy through an older unsuccessful reply and immediately retries it there.
 - **Branch from here** opens a copy through the selected completed reply.
 - **Edit in branch** copies the history before the selected user message. Edit the prefilled message and choose **Send** when ready. Editing the first message starts with an empty transcript.

@@ -48,7 +48,7 @@ The browser stores the selected conversation ID in local storage. Transcripts an
 
 ### Retry and branch requests
 
-Use same-origin requests with `Content-Type: application/json`. To retry, submit a fresh `exchangeId` and set `retryOf` to the final exchange ID in that chat. The gateway checks the ID, exact message text and status (`failed`, `stopped` or `interrupted`) in the transaction that reserves the new exchange. It uses the chat’s saved model and sampling settings. The original attempt stays visible and contributes no messages to the new request. A stale or mismatched retry returns HTTP 409. After Stop, the browser reads the saved transcript until the active exchange settles. When an acknowledgement is lost, resubmitting the same request reuses its original IDs so a duplicate can reopen the saved result.
+Use same-origin requests with `Content-Type: application/json`. To retry, submit a fresh `exchangeId` and set `retryOf` to the final exchange ID in that chat. The gateway checks the ID, exact message text and status (`failed`, `stopped` or `interrupted`) in the transaction that reserves the new exchange. It uses the chat’s saved model and sampling settings. Each retry stores its predecessor in `exchanges.retry_of` and returns it as `retryOf` when reading the chat. The browser displays one prompt with the latest reply and groups earlier attempts under **Previous attempts**. Those attempts contribute no messages to the new request. Ordinary sends and legacy rows without this link remain separate even when their text matches. A stale or mismatched retry returns HTTP 409. After Stop, the browser reads the saved transcript until the active exchange settles. When an acknowledgement is lost, resubmitting the same request reuses its original IDs so a duplicate can reopen the saved result.
 
 To branch, post a body such as `{"conversationId":"new-chat","exchangeId":"source-turn","mode":"after"}` to the source chat’s `/branches` route. The destination ID must be unused, including by deleted chats.
 
@@ -58,7 +58,7 @@ To branch, post a body such as `{"conversationId":"new-chat","exchangeId":"sourc
 | `edit` | Exchange before the selected prompt, if any | Prefill the selected prompt and wait for Send. |
 | `retry` | Selected unsuccessful exchange | Submit a separate retry using the last copied exchange ID. |
 
-The branch request itself makes no provider call. One SQLite transaction copies the current settings and the transcript prefix with fresh IDs, including historical models, statuses and partial replies. A checkpoint qualifies when its last covered exchange is inside the prefix, even if a later message triggered summarization. The transaction remaps sequence boundaries, summary versions and ordered context source IDs while preserving historical budgets. A missing reference rolls back the copy. Neither chat depends on the other for subsequent dispatch, context inspection or deletion.
+The branch request itself makes no provider call. One SQLite transaction copies the current settings and the transcript prefix with fresh IDs, including historical models, statuses and partial replies. A checkpoint qualifies when its last covered exchange is inside the prefix, even if a later message triggered summarization. The transaction remaps retry links, sequence boundaries, summary versions and ordered context source IDs while preserving historical budgets. A missing reference rolls back the copy. Neither chat depends on the other for subsequent dispatch, context inspection or deletion.
 
 ### Saved exchange dispatch
 

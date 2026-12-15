@@ -132,6 +132,9 @@ export class History {
           if (!db.prepare("PRAGMA table_info(conversations)").all().some(column => column.name === "sampling")) {
             db.exec("ALTER TABLE conversations ADD COLUMN sampling TEXT NOT NULL DEFAULT '{}'");
           }
+          if (!db.prepare("PRAGMA table_info(exchanges)").all().some(column => column.name === "retry_of")) {
+            db.exec("ALTER TABLE exchanges ADD COLUMN retry_of TEXT REFERENCES exchanges(id)");
+          }
           if (!db.prepare("PRAGMA table_info(contexts)").all().some(column => column.name === "budget")) {
             db.exec("ALTER TABLE contexts ADD COLUMN budget TEXT");
           }
@@ -156,10 +159,10 @@ export class History {
     return this.access(db => {
       const chat = db.prepare("SELECT id, title, model, sampling FROM conversations WHERE id = ?").get(id);
       if (!chat) throw missing();
-      const exchanges = db.prepare(`SELECT id, model, user, assistant, status,
+      const exchanges = db.prepare(`SELECT id, model, user, assistant, status, retry_of AS retryOf,
         EXISTS(SELECT 1 FROM contexts WHERE exchange = exchanges.id) AS hasContext
         FROM exchanges WHERE conversation = ? ORDER BY seq`).all(id)
-        .map(row => ({ ...row, hasContext: Boolean(row.hasContext) }));
+        .map(({ retryOf, ...row }) => ({ ...row, ...(retryOf && { retryOf }), hasContext: Boolean(row.hasContext) }));
       return { ...chat, sampling: parseSampling(JSON.parse(String(chat.sampling))), exchanges };
     });
   }
@@ -216,13 +219,14 @@ export class History {
         const ids = new Map<string, string>();
         const boundaries = new Map<number, number>();
         const versions = new Map<number, number>();
-        const rows = db.prepare(`SELECT seq, id, model, user, assistant, status FROM exchanges
+        const rows = db.prepare(`SELECT seq, id, model, user, assistant, status, retry_of FROM exchanges
           WHERE conversation = ? AND seq <= ? ORDER BY seq`).all(source, end);
-        const insert = db.prepare(`INSERT INTO exchanges (id, conversation, model, user, assistant, status)
-          VALUES (?, ?, ?, ?, ?, ?)`);
+        const insert = db.prepare(`INSERT INTO exchanges (id, conversation, model, user, assistant, status, retry_of)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`);
         for (const row of rows) {
           const fresh = crypto.randomUUID();
-          const result = insert.run(fresh, id, row.model, row.user, row.assistant, row.status);
+          const retryOf = row.retry_of === null ? null : remap(ids, String(row.retry_of));
+          const result = insert.run(fresh, id, row.model, row.user, row.assistant, row.status, retryOf);
           ids.set(String(row.id), fresh);
           boundaries.set(Number(row.seq), Number(result.lastInsertRowid));
         }
@@ -278,7 +282,8 @@ export class History {
         db.prepare(`INSERT INTO conversations (id, title, model, sampling, activity)
           VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(activity), 0) + 1 FROM conversations))
           ON CONFLICT(id) DO UPDATE SET model = excluded.model, sampling = excluded.sampling, activity = excluded.activity`).run(id, title, model, JSON.stringify(chat.sampling));
-        db.prepare("INSERT INTO exchanges (id, conversation, model, user) VALUES (?, ?, ?, ?)").run(exchange, id, model, user.content);
+        db.prepare("INSERT INTO exchanges (id, conversation, model, user, retry_of) VALUES (?, ?, ?, ?, ?)")
+          .run(exchange, id, model, user.content, retryOf ?? null);
         db.exec("COMMIT");
         return chat;
       } catch (error) {
