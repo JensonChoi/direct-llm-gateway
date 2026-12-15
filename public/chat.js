@@ -96,7 +96,10 @@ async function refreshModels() {
   if (byId("connection").hidden || provider.value !== "Ollama" || loading) return;
 
   inventoryRequest = new AbortController();
-  const { signal } = inventoryRequest;
+  await populateModels(installed, inventoryStatus, model, inventoryRequest.signal);
+}
+
+async function populateModels(installed, inventoryStatus, model, signal) {
   inventoryStatus.textContent = "Checking installed models…";
   try {
     const response = await api("/api/ollama/models", { signal });
@@ -220,8 +223,148 @@ function action(turn, name, run) {
   button.type = "button";
   button.textContent = name;
   button.onclick = run;
-  turn.note.parentElement.append(button);
+  turn.note.closest("article").append(button);
   return button;
+}
+
+function comparisonControls(reply, id, item) {
+  const article = reply.note.parentElement;
+  const fragment = byId("comparison").content.cloneNode(true);
+  const panel = fragment.querySelector(".alternative");
+  const picker = fragment.querySelector("form");
+  const target = picker.elements.namedItem("provider");
+  const input = picker.elements.namedItem("model");
+  const list = picker.querySelector("select.installed");
+  const selector = panel.querySelector("select");
+  const body = panel.querySelector("p");
+  const note = panel.querySelector("small");
+  const stop = panel.querySelector("button");
+  const choices = { ...models };
+  let inventory;
+  item.comparisons ??= [];
+
+  function display(entry) {
+    if (panel.hidden) {
+      const answers = document.createElement("div");
+      answers.className = "answers";
+      const original = document.createElement("div");
+      article.prepend(answers);
+      original.append(article.querySelector("h2"), reply.body, reply.note);
+      answers.append(original, panel);
+      panel.hidden = false;
+    }
+    showAnswer(entry);
+    selector.hidden = entry.status === "active" || !item.comparisons.some(c => c.id !== entry.id);
+    selector.replaceChildren(...item.comparisons.map((c, i) =>
+      new Option((i + 1) + " · " + label(c.model) + " · " + c.status, c.id)).reverse());
+    selector.value = entry.id;
+  }
+
+  function showAnswer(entry) {
+    panel.querySelector("h2").textContent = label(entry.model);
+    body.textContent = entry.assistant;
+    note.textContent = entry.error?.message || replyNotes[entry.status];
+  }
+
+  selector.onchange = () => showAnswer(item.comparisons.find(c => c.id === selector.value));
+
+  function changeTarget() {
+    inventory?.abort();
+    input.value = choices[target.value];
+    list.hidden = true;
+    list.replaceChildren();
+    list.parentElement.hidden = target.value !== "Ollama";
+    if (target.value === "Ollama") {
+      inventory = new AbortController();
+      populateModels(list, picker.querySelector("small"), input, inventory.signal);
+    }
+  }
+
+  const toggle = action(reply, "Try another model", () => {
+    picker.hidden = !picker.hidden;
+    toggle.setAttribute("aria-expanded", String(!picker.hidden));
+    if (picker.hidden) {
+      inventory?.abort();
+      toggle.focus();
+    } else {
+      changeTarget();
+      target.focus();
+      picker.scrollIntoView({ block: "nearest" });
+    }
+  });
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.after(picker);
+  target.value = provider.value;
+  target.onchange = changeTarget;
+  input.oninput = () => choices[target.value] = list.value = input.value;
+  list.onchange = () => choices.Ollama = input.value = list.value;
+  picker.querySelector('button[type="button"]').onclick = () => toggle.click();
+  picker.onkeydown = event => {
+    if (event.key === "Escape") toggle.click();
+  };
+  stop.onclick = () => {
+    stop.disabled = true;
+    stopReply();
+  };
+  if (item.comparisons.length) display(item.comparisons.at(-1));
+
+  picker.onsubmit = async event => {
+    event.preventDefault();
+    if (active || loading) return;
+    const comparisonId = crypto.randomUUID();
+    const model = target.value.toLowerCase() + "/" + input.value.trim();
+    const entry = { id: comparisonId, model, assistant: "", status: "active" };
+    toggle.click();
+    display(entry);
+    const request = { comparison: true, body, note, controller: new AbortController() };
+    active = request;
+    controls();
+    note.textContent = "Checking context budget…";
+    stop.hidden = stop.disabled = false;
+    stop.focus();
+    panel.scrollIntoView({ block: "start" });
+    const url = endpoint + "/" + id;
+    try {
+      await saving;
+      const response = await api(url + "/exchanges/" + item.id + "/comparisons", {
+        ...jsonRequest("POST", { comparisonId, model }), signal: request.controller.signal,
+      });
+      if (active !== request) return;
+      request.chatId = id;
+      if (request.stopping) request.controller.abort();
+      await readReply(response, request);
+      if (active !== request) return;
+      item.comparisons.push({ ...entry, assistant: body.textContent, status: "completed" });
+      display(item.comparisons.at(-1));
+    } catch (error) {
+      // Reconcile only this reply so an open attempt, draft and chat settings survive Stop.
+      while (active === request) {
+        try {
+          const chat = await (await api(url)).json();
+          if (active !== request) return;
+          item.comparisons = chat.exchanges.find(row => row.id === item.id).comparisons;
+          const saved = item.comparisons.find(c => c.id === comparisonId);
+          if (saved?.status === "active") {
+            await new Promise(resolve => setTimeout(resolve, 250));
+            continue;
+          }
+          if (saved) display(saved);
+          else display({ ...entry, status: "failed", error });
+        } catch (loadError) {
+          display({ ...entry, assistant: body.textContent, status: "failed", error: loadError });
+        }
+        break;
+      }
+    } finally {
+      if (active === request) {
+        active = null;
+        stop.hidden = true;
+        controls();
+        byId("status").textContent = note.textContent || "Comparison complete";
+        if (document.activeElement === document.body || document.activeElement === stop) toggle.focus({ preventScroll: true });
+      }
+    }
+  };
 }
 
 function replyAction(reply, item, latest, attempts = []) {
@@ -299,8 +442,10 @@ const replyNotes = { active: "Reply in progress", stopped: "Stopped", failed: "F
 function savedReply(id, item, parent) {
   const reply = turn(parent === transcript ? "assistant" : "attempt", label(item.model), item.assistant, parent);
   reply.note.textContent = replyNotes[item.status];
-  if (item.hasContext) contextButton(reply, id, item.id);
-  else if (item.status !== "active") {
+  if (item.hasContext) {
+    contextButton(reply, id, item.id);
+    if (item.status !== "active") comparisonControls(reply, id, item);
+  } else if (item.status !== "active") {
     const unavailable = document.createElement("small");
     unavailable.textContent = "Context unavailable";
     reply.note.after(unavailable);
@@ -319,7 +464,7 @@ function previousAttempts(reply, id, attempts) {
     const previous = savedReply(id, item, details);
     action(previous, "Retry in branch", () => branch(item, "retry"));
   }
-  reply.note.parentElement.append(details);
+  reply.note.closest("article").append(details);
 }
 
 // A reload, another tab or a pending cancellation may still own the stream.
@@ -329,7 +474,7 @@ async function loadTranscript(id, version) {
     if (navigation !== version) return;
     renderChat(chat);
     controls();
-    if (chat.exchanges.at(-1)?.status !== "active") return chat;
+    if (!chat.exchanges.some(item => item.status === "active" || item.comparisons?.some(c => c.status === "active"))) return chat;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
 }
@@ -385,13 +530,15 @@ function controls() {
   byId("reset").disabled = branching;
   for (const button of byId("chats").children) button.disabled = branching;
   for (const button of transcript.querySelectorAll("button")) {
+    if (button.classList.contains("comparison-stop")) continue;
     button.disabled = loading || Boolean(active) || !temperature.validity.valid || !model.value.trim();
   }
+  for (const field of transcript.querySelectorAll("input, select")) field.disabled = loading || Boolean(active);
   byId("sampling").disabled = loading || Boolean(active);
   byId("send").disabled = !temperature.validity.valid || loading || Boolean(active) || !message.value.trim() || !model.value.trim();
   byId("delete-chat").hidden = !selected;
   byId("delete-chat").disabled = loading || Boolean(active);
-  byId("stop").hidden = !active || active.stopping;
+  byId("stop").hidden = !active || active.stopping || active.comparison;
   installed.disabled = provider.disabled = model.disabled = loading || Boolean(active);
   byId("selection").textContent = label(modelId());
   byId("hint").hidden = provider.value !== "Ollama";
@@ -452,14 +599,14 @@ async function readReply(response, request) {
         const summarizing = payload.status === "summarizing";
         request.note.textContent = summarizing ? "Summarizing earlier messages…" : "Responding…";
         byId("status").textContent = request.note.textContent;
-        if (payload.status === "dispatching") contextButton(request, request.chatId, request.exchangeId);
+        if (!request.comparison && payload.status === "dispatching") contextButton(request, request.chatId, request.exchangeId);
         continue;
       }
       const content = payload.choices[0].delta.content;
       if (content) {
         const follow = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 48;
         request.body.append(content);
-        if (follow) transcript.scrollTop = transcript.scrollHeight;
+        if (follow && !request.comparison) transcript.scrollTop = transcript.scrollHeight;
       }
     }
   }
@@ -526,6 +673,7 @@ async function send(content, attempts = []) {
     }
     const item = { user: content, id: body.exchangeId, status: "completed" };
     if (prompt) action(prompt, "Edit in branch", () => branch(item, "edit"));
+    comparisonControls(request, id, item);
     replyAction(request, item, true);
     finish(request, "");
   } catch (error) {
@@ -569,14 +717,15 @@ async function send(content, attempts = []) {
   }
 }
 
-byId("stop").onclick = () => {
+byId("stop").onclick = stopReply;
+function stopReply() {
   if (!active) return;
   active.stopping = true;
   active.note.textContent = "Stopping…";
   controls();
   // Wait for acknowledgement so we can reconcile the saved exchange, even on the first send.
   if (active.chatId) active.controller.abort();
-};
+}
 byId("delete-chat").onclick = async () => {
   const id = selected;
   if (!id || !window.confirm('Permanently delete “' + byId("title").textContent + '” and all its messages?')) return;

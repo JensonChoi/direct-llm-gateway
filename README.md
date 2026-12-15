@@ -37,6 +37,14 @@ The highlighted chat receives the next reply. A branch appears as **Branch · Or
 
 See the [saved chat API](docs/architecture.md#retry-and-branch-requests) for the request fields and branch modes.
 
+### Compare model replies
+
+Choose **Try another model** on a reply with **View context sent**, including a reply under **Previous attempts**. Pick a provider and enter a model ID or select an installed Ollama model. **Compare** sends the exact recorded messages to that provider, including any historical summary. Check the context before sending local chat content to a cloud provider.
+
+The new answer streams beside the original, or below it on a narrow screen. **Stop** saves the partial answer. The newest comparison appears first. Use **Saved comparisons** to revisit others. If the recorded input is too large, the panel shows its estimated size and the target’s input budget. Choose **Try another model** again to select a larger window. Replay never shortens or summarizes your messages.
+
+Comparisons inherit the current Temperature and applicable Ollama Thinking setting. They leave the composer draft and chat settings alone. Follow-ups and summaries use the original conversation. A branch gets independent copies of comparisons for the replies it retains. See the [comparison API](docs/architecture.md#comparison-requests).
+
 ### Context limits for saved chats
 
 The gateway keeps the full transcript in SQLite. When a request would exceed the selected model’s input budget, the browser shows **Summarizing earlier messages…** while that same model summarizes the oldest completed exchanges. The next reply uses the saved summary, recent pairs in their original wording, and your new message. Expand **View context sent** under a reply to see its ordered messages, effective window and source, input budget, and reply allowance. The estimated input before compaction and at dispatch shows why the gateway generated or reused a summary. These figures stay available after a model unloads, settings change, or the gateway restarts. Older dispatch records still show their messages with a notice that historical budget information is unavailable.

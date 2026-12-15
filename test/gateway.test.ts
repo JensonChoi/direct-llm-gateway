@@ -616,7 +616,7 @@ test("CLI leaves storage unopened, and competing or repeated exchange IDs never 
     assert.equal((await submit(url, "one", "exchange", "first")).status, 409);
     const transcript = await (await fetch(new URL("/api/conversations/one", url))).json();
     assert.deepEqual(transcript.exchanges, [
-      { id: "exchange", hasContext: true, model: "ollama/m", user: "first", assistant: "partial", status: "completed" },
+      { id: "exchange", comparisons: [], hasContext: true, model: "ollama/m", user: "first", assistant: "partial", status: "completed" },
     ]);
     assert.deepEqual(seen, ["private prompt", "first"]);
   } finally { gate.resolve(); }
@@ -880,6 +880,7 @@ const historyLabel = "Historical conversation summary:\n";
 for (const provider of ["ollama", "gemini", "openai"]) {
   test(provider + " keeps recent pairs, reuses its summary after restart and preserves older dispatches", async t => {
     const historyPath = await historyFile(t);
+    const target = provider === "ollama" ? "gemini" : provider === "gemini" ? "openai" : "ollama";
     const prompt = (n: number) => String(n).repeat(115);
     const reply = "r".repeat(87);
     const pair = (n: number): Message[] => [{ role: "user", content: prompt(n) }, { role: "assistant", content: reply }];
@@ -889,9 +890,11 @@ for (const provider of ["ollama", "gemini", "openai"]) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString());
-      const gemini = provider === "gemini";
+      const destination = generations.length === 6 ? target : provider;
+      assert.ok(req.url!.startsWith("/" + destination + "/"));
+      const gemini = destination === "gemini";
       const stream = gemini ? req.url!.includes("streamGenerateContent") : body.stream;
-      assert.equal(req.headers.authorization, provider === "openai" ? "Bearer openai-secret" : undefined);
+      assert.equal(req.headers.authorization, destination === "openai" ? "Bearer openai-secret" : undefined);
       assert.equal(req.headers["x-goog-api-key"], gemini ? "gemini-secret" : undefined);
       const turns: Message[] = gemini ? body.contents.map((part: { role: string; parts: { text: string }[] }) => ({
         role: part.role === "model" ? "assistant" : "user", content: part.parts[0].text,
@@ -926,7 +929,9 @@ for (const provider of ["ollama", "gemini", "openai"]) {
     ]);
     assert.deepEqual(summaries, [batch(1, 2)]);
     await new Promise<void>(resolve => gateway.gateway.close(() => resolve()));
-    gateway = await fixture(t, handler, { historyPath, contextLimits: { [provider + "/m"]: 1536 } }, loaded);
+    gateway = await fixture(t, handler, {
+      historyPath, contextLimits: { [provider + "/m"]: 1536, [target + "/alt"]: 1536 },
+    }, loaded);
     await send(5);
     assert.deepEqual(generations[4], [summary(1), ...pair(3), ...pair(4), pair(5)[0]]);
     await send(6);
@@ -947,6 +952,12 @@ for (const provider of ["ollama", "gemini", "openai"]) {
         },
       });
     }
+    const replay = await savedPost(gateway.url, "saved/exchanges/e4/comparisons", {
+      comparisonId: "replay", model: target + "/alt",
+    });
+    assert.match(await replay.text(), /\[DONE\]/);
+    assert.deepEqual(generations[6], [summary(1), ...pair(3), pair(4)[0]]);
+    assert.equal(summaries.length, 2);
     assert.equal((await inspect("other")).status, 404);
     const url = new URL("/api/conversations/saved", gateway.url);
     assert.equal((await (await fetch(url)).json()).exchanges.length, 6);
@@ -1430,11 +1441,17 @@ test("Chromium groups repeated retries but keeps identical manual sends and edit
   assert.deepEqual(await prompts.allTextContents(), ["same", "same"]);
   assert.deepEqual(await page.locator("article.assistant > p").allTextContents(), ["reply 3", "reply 4"]);
   assert.deepEqual(await page.locator(".attempt > small").allTextContents(), ["Failed", "Interrupted"]);
+  const attempt = page.locator(".attempt").last();
+  await attempt.getByText("Try another model").click();
+  await attempt.getByLabel("Comparison model ID").fill("alternate");
+  await attempt.getByRole("button", { name: "Compare", exact: true }).click();
+  await attempt.getByText("reply 5").waitFor();
+  await attempt.getByText("reply 2").waitFor();
   await page.getByText("Edit in branch").first().click();
   await page.getByRole("heading", { name: "Branch · same" }).waitFor();
   assert.equal(await prompts.count(), 0);
   assert.equal(await page.inputValue("#message"), "same");
-  assert.equal(calls, 4);
+  assert.equal(calls, 5);
 });
 
 test("Stop before acknowledgement announces the saved outcome when the provider already finished", { timeout: 15000 }, async t => {
@@ -1471,4 +1488,187 @@ test("Stop before acknowledgement announces the saved outcome when the provider 
     assert.equal(await page.textContent("#status"), outcome);
   }
   assert.equal(calls, 3);
+});
+
+test("comparisons respect loaded budgets, preserve settings and branch independently", async t => {
+  const calls: { messages: Message[]; model: string; temperature: number; reasoning_effort?: string }[] = [];
+  const { url, gateway, historyPath } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    calls.push(body);
+    assert.equal(req.headers.authorization, body.model === "cloud" ? "Bearer openai-secret" : undefined);
+    assert.equal(req.headers["x-goog-api-key"], undefined);
+    res.end(event({ choices: [{ delta: { content: "answer " + calls.length } }] }) + "data: [DONE]\n\n");
+  }, {}, [{ name: "tiny:latest", context_length: 23 }]);
+  const path = "source/exchanges/one/comparisons";
+  const compare = (comparisonId: string, model: string) => savedPost(url, path, { comparisonId, model });
+  await (await savedPost(url, "source/exchanges", {
+    exchangeId: "one", message: "🌱", model: "ollama/base", temperature: 0.4, thinking: false,
+  })).text();
+  assert.equal((await compare("bad", "plain")).status, 400);
+  assert.equal((await savedPost(url, "other/exchanges/one/comparisons", { comparisonId: "other", model: "ollama/m" })).status, 404);
+  const tooBig = await compare("small", "ollama/tiny");
+  assert.equal(tooBig.status, 422);
+  const { error } = await tooBig.json();
+  assert.equal(error.estimatedInput, 12);
+  assert.equal(error.inputBudget, 11);
+  assert.equal(calls.length, 1);
+  for (const model of ["ollama/local", "openai/cloud"]) {
+    assert.match(await (await compare(model.split("/")[1], model)).text(), /\[DONE\]/);
+  }
+  assert.equal((await compare("local", "openai/cloud")).status, 409);
+  assert.equal(calls[1].reasoning_effort, "none");
+  assert.equal(calls[2].reasoning_effort, undefined);
+  assert.deepEqual(calls.map(c => c.temperature), [0.4, 0.4, 0.4]);
+  const source = new URL("/api/conversations/source", url);
+  const chat = await (await fetch(source)).json();
+  assert.equal(chat.model, "ollama/base");
+  assert.deepEqual(chat.sampling, { temperature: 0.4, thinking: false });
+  const comparisons = chat.exchanges[0].comparisons;
+  assert.equal(comparisons.length, 3);
+  assert.equal(comparisons[0].budget.source, "loaded");
+  assert.deepEqual(comparisons[2].sampling, { temperature: 0.4 });
+  await (await submit(url, "source", "next", "more")).text();
+  assert.deepEqual(calls[3].messages, [
+    { role: "user", content: "🌱" }, { role: "assistant", content: "answer 1" }, { role: "user", content: "more" },
+  ]);
+  const copy = await (await savedPost(url, "source/branches", {
+    conversationId: "copy", exchangeId: "one", mode: "after",
+  })).json();
+  const copied = copy.exchanges[0];
+  for (const [i, comparison] of comparisons.entries()) {
+    assert.notEqual(copied.comparisons[i].id, comparison.id);
+    assert.deepEqual({ ...copied.comparisons[i], id: comparison.id }, comparison);
+  }
+  assert.equal((await fetch(source, { method: "DELETE" })).status, 204);
+  await (await savedPost(url, "copy/exchanges/" + copied.id + "/comparisons", { comparisonId: "new", model: "ollama/local" })).text();
+  assert.deepEqual(calls[4].messages, calls[0].messages);
+  await new Promise<void>(resolve => gateway.close(() => resolve()));
+  const db = new DatabaseSync(historyPath);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM comparisons").get()!.n, 4);
+  db.exec("UPDATE comparisons SET status = 'active', assistant = 'fragment' WHERE id = 'new'");
+  db.close();
+  const next = await fixture(t, () => assert.fail(), { historyPath });
+  const restarted = await (await fetch(new URL("/api/conversations/copy", next.url))).json();
+  const saved = restarted.exchanges[0].comparisons.at(-1);
+  assert.equal(saved.status, "interrupted");
+  assert.equal(saved.assistant, "fragment");
+});
+
+test("active comparisons exclude competing work and save incomplete streams and provider errors", { timeout: 6000 }, async t => {
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  const { url } = await fixture(t, async (_req, res) => {
+    calls++;
+    if (calls === 3) return res.writeHead(429).end();
+    res.write(event({ choices: [{ delta: { content: "first" } }] }));
+    if (calls === 2) {
+      await release.promise;
+      return res.end(event({ choices: [{ delta: { content: " second" } }] }));
+    }
+    res.end("data: [DONE]\n\n");
+  }, { openaiKey: undefined, geminiKey: undefined });
+  await (await submit(url, "chat", "one", "start")).text();
+  const compare = (comparisonId: string) => savedPost(url, "chat/exchanges/one/comparisons", { comparisonId, model: "ollama/alt" });
+  const chat = new URL("/api/conversations/chat", url);
+  const read = async () => (await (await fetch(chat)).json()).exchanges[0].comparisons;
+  const response = await compare("a");
+  let text = "";
+  for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
+    text += chunk;
+    if (text.includes("first") && !text.includes("second")) {
+      assert.equal((await read())[0].assistant, "first");
+      assert.equal((await compare("b")).status, 409);
+      assert.equal((await submit(url, "chat", "next", "next")).status, 409);
+      assert.equal((await fetch(chat, { method: "DELETE" })).status, 409);
+      assert.equal((await savedPost(url, "chat/branches", { conversationId: "copy", exchangeId: "one", mode: "after" })).status, 409);
+      release.resolve();
+    }
+  }
+  assert.doesNotMatch(text, /\[DONE\]/);
+  assert.match(text, /upstream_failure/);
+  assert.match(await (await compare("b")).text(), /rate_limited/);
+  const [partial, failed] = await read();
+  assert.equal(partial.status, "interrupted");
+  assert.equal(partial.assistant, "first second");
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error.code, "rate_limited");
+  assert.equal(calls, 3);
+});
+
+test("Chromium compares models by keyboard, stops a stream and restores saved choices on mobile", { timeout: 20000 }, async t => {
+  const cancelled = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { model } = JSON.parse(Buffer.concat(chunks).toString());
+    calls.push(model);
+    res.write(event({ choices: [{ delta: { content: "from " + model } }] }));
+    if (model === "slow") {
+      res.once("close", () => cancelled.resolve());
+      return;
+    }
+    res.end("data: [DONE]\n\n");
+  }, { contextLimits: { "ollama/tiny": 10 } });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(4000);
+  await page.route("**/api/ollama/models", route => route.fulfill({ json: {
+    models: [{ name: "local:1", loaded: true, contextLength: 4096 }],
+  } }));
+  await page.goto(new URL("/", url).href);
+  await page.fill("#message", "start");
+  await page.click("#send");
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const open = button("Try another model");
+  await open.waitFor();
+  await page.fill("#message", "keep draft");
+  await open.press("Enter");
+  const provider = page.getByLabel("Comparison provider");
+  assert.ok(await provider.evaluate(node => node === document.activeElement));
+  const input = page.getByLabel("Comparison model ID");
+  await input.fill("tiny");
+  await input.press("Enter");
+  const panel = page.locator(".alternative");
+  await panel.getByText(/13 tokens.*5 input tokens/).waitFor();
+  await open.press("Enter");
+  const list = page.getByLabel("Installed comparison models");
+  await list.press("Home");
+  assert.equal(await input.inputValue(), "local:1");
+  await button("Compare").press("Enter");
+  await panel.getByText("from local:1").waitFor();
+  await open.press("Enter");
+  await provider.selectOption("OpenAI");
+  await input.fill("slow");
+  await input.press("Enter");
+  await panel.getByText("from slow").waitFor();
+  await button("Stop").press("Enter");
+  await cancelled.promise;
+  await panel.getByText("Stopped", { exact: true }).waitFor();
+  await open.press("Enter");
+  await input.fill("manual");
+  await button("Compare").press("Enter");
+  await panel.getByText("from manual").waitFor();
+  assert.equal(await page.inputValue("#message"), "keep draft");
+  assert.equal(await page.inputValue("#provider"), "Ollama");
+  assert.equal(await page.inputValue("#model"), "gemma4:12b");
+  assert.deepEqual(calls, ["gemma4:12b", "local:1", "slow", "manual"]);
+  const original = page.locator(".answers > div");
+  assert.ok((await original.boundingBox())!.x < (await panel.boundingBox())!.x);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await panel.getByText("from manual").waitFor();
+  await panel.getByText("OpenAI · manual", { exact: true }).waitFor();
+  await original.getByText("Ollama · gemma4:12b").waitFor();
+  const box = (await original.boundingBox())!;
+  assert.ok(box.y + box.height <= (await panel.boundingBox())!.y);
+  assert.ok(await page.locator("#transcript").evaluate(el => el.scrollWidth <= el.clientWidth));
+  const saved = page.getByLabel("Saved comparisons");
+  await saved.press("3");
+  await panel.getByText("Stopped", { exact: true }).waitFor();
+  await saved.selectOption({ index: 2 });
+  await panel.getByText("from local:1").waitFor();
 });
