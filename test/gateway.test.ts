@@ -1623,7 +1623,7 @@ test("Chromium compares models by keyboard, stops a stream and restores saved ch
   await page.fill("#message", "start");
   await page.click("#send");
   const button = (name: string) => page.getByRole("button", { name, exact: true });
-  const open = button("Try another model");
+  const open = page.getByRole("button", { name: "Try another model", disabled: false });
   await open.waitFor();
   await page.fill("#message", "keep draft");
   await open.press("Enter");
@@ -1635,7 +1635,8 @@ test("Chromium compares models by keyboard, stops a stream and restores saved ch
   const panel = page.locator(".alternative");
   await panel.getByText(/13 tokens.*5 input tokens/).waitFor();
   await open.press("Enter");
-  const list = page.getByLabel("Installed comparison models");
+  const list = page.getByRole("listbox", { name: "Installed comparison models" });
+  await list.waitFor();
   await list.press("Home");
   assert.equal(await input.inputValue(), "local:1");
   await button("Compare").press("Enter");
