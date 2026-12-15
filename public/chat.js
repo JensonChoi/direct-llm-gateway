@@ -294,9 +294,11 @@ function renderChat(chat) {
   return attempts;
 }
 
+const replyNotes = { active: "Reply in progress", stopped: "Stopped", failed: "Failed", interrupted: "Interrupted", completed: "" };
+
 function savedReply(id, item, parent) {
   const reply = turn(parent === transcript ? "assistant" : "attempt", label(item.model), item.assistant, parent);
-  reply.note.textContent = { active: "Reply in progress", stopped: "Stopped", failed: "Failed", interrupted: "Interrupted" }[item.status] || "";
+  reply.note.textContent = replyNotes[item.status];
   if (item.hasContext) contextButton(reply, id, item.id);
   else if (item.status !== "active") {
     const unavailable = document.createElement("small");
@@ -544,9 +546,10 @@ async function send(content, attempts = []) {
           showError(error);
           return;
         }
-        if (last?.id === body.exchangeId) pendingSubmission = null;
-        if (request.stopping || (last?.id === body.exchangeId && last.status === "completed")) {
-          finish(request, last?.status === "stopped" ? "Stopped" : "");
+        const saved = chat.exchanges.find(item => item.id === body.exchangeId);
+        if (saved) pendingSubmission = null;
+        if (saved && (request.stopping || saved.status === "completed")) {
+          finish(request, replyNotes[saved.status]);
           message.focus();
           return;
         }

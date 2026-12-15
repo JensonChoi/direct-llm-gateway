@@ -1436,3 +1436,39 @@ test("Chromium groups repeated retries but keeps identical manual sends and edit
   assert.equal(await page.inputValue("#message"), "same");
   assert.equal(calls, 4);
 });
+
+test("Stop before acknowledgement announces the saved outcome when the provider already finished", { timeout: 15000 }, async t => {
+  let calls = 0;
+  const { url } = await fixture(t, (_req, res) => {
+    calls++;
+    if (calls > 1) res.write(event({ choices: [{ delta: { content: "fragment" } }] }));
+    res.end(calls === 3 ? "data: [DONE]\n\n" : "");
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  for (const outcome of ["Failed", "Interrupted", "Reply complete"]) {
+    const saved = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route("**/exchanges", async route => {
+      const response = await route.fetch();
+      saved.resolve();
+      await release.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await page.fill("#message", outcome);
+    await page.click("#send");
+    await saved.promise;
+    try {
+      await page.click("#stop");
+      assert.ok(await page.isDisabled("#send"));
+    } finally { release.resolve(); }
+    await page.locator("#message:focus").waitFor();
+    const reply = page.locator("article.assistant").last();
+    if (outcome === "Reply complete") await reply.getByText("Branch from here").waitFor();
+    else await reply.getByRole("button", { name: "Retry", exact: true }).waitFor();
+    assert.equal(await page.textContent("#status"), outcome);
+  }
+  assert.equal(calls, 3);
+});
