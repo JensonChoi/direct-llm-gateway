@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { GatewayError, historyBranch, historyComparison, historyExchange, historyId, invalid, parseModel, parseSampling, parseRequest, record } from "./protocol.ts";
 import type { ChatRequest } from "./protocol.ts";
-import { callProvider, completion, contextWindow, ollamaModels, providerHeaders, streamChoices, summarize } from "./providers.ts";
+import { callProvider, completion, contextWindow, createCatalogs, ollamaModels, providerHeaders, streamChoices, summarize } from "./providers.ts";
 import type { Config } from "./providers.ts";
 import type { Generation } from "./history.ts";
 import { History } from "./history.ts";
@@ -33,6 +33,7 @@ function json(res: ServerResponse, status: number, value: unknown) {
 }
 
 export function createGateway(config: Config, log = console.info) {
+  const catalogs = createCatalogs(config);
   const history = new History(config.historyPath);
   let requests = 0;
   let closed = false;
@@ -49,7 +50,7 @@ export function createGateway(config: Config, log = console.info) {
       return;
     }
     const route = /^\/api\/conversations(?:\/([^/]+)(\/branches|\/exchanges(?:\/([^/]+)\/(context|comparisons))?)?)?$/.exec(req.url ?? "");
-    const inventory = req.url === "/api/ollama/models";
+    const inventory = /^\/api\/(ollama|gemini|openai)\/models(\?refresh=1)?$/.exec(req.url ?? "");
     if (!inventory && !route && (req.url !== "/v1/chat/completions" || req.method !== "POST")) {
       json(res, 404, { error: { code: "not_found", message: "Use POST /v1/chat/completions." } });
       return;
@@ -83,9 +84,12 @@ export function createGateway(config: Config, log = console.info) {
         res.setHeader("Cache-Control", "no-store");
       }
       if (inventory) {
-        if (req.method !== "GET") throw new GatewayError(405, "method_not_allowed", "Use GET to list Ollama models.");
-        provider = "ollama";
+        if (req.method !== "GET") throw new GatewayError(405, "method_not_allowed", "Use GET to list models.");
+        provider = inventory[1];
         startTimeout();
+        if (provider === "gemini" || provider === "openai") {
+          return json(res, 200, await catalogs(provider, Boolean(inventory[2]), upstream.signal));
+        }
         return json(res, 200, await ollamaModels(config, upstream.signal));
       }
       if (route) {

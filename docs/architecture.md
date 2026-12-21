@@ -24,6 +24,16 @@ flowchart LR
 
 [main.ts](../src/main.ts) binds to `127.0.0.1` on `PORT` (default `3000`). It sets the upstream deadline to 120 seconds. [server.ts](../src/server.ts) accepts configuration and a log function through `createGateway`. This lets the [HTTP tests](../test/gateway.test.ts) exercise the listener against loopback providers.
 
+## Cloud model discovery
+
+Model settings calls same-origin `GET /api/gemini/models` or `GET /api/openai/models`. Each entry in the `models` array contains `id`, nullable `inputTokenLimit` and `outputTokenLimit`, and `compatibility`. These routes share the gateway deadline and disconnect signal, reject redirects, and send only the selected provider’s credentials. They never open SQLite or request a completion.
+
+The [Gemini Models API](https://ai.google.dev/api/models) supplies page tokens. The gateway encodes each token as a query parameter on the configured endpoint, rejects repeated tokens, keeps models advertising `generateContent`, and strips the `models/` prefix. Compatibility is `generateContent`. Token counts are for display only. The [OpenAI Models API](https://developers.openai.com/api/reference/resources/models/methods/list) lacks endpoint capability and limit information. The endpoint defines no pagination parameters. If a compatible server signals more results with `has_more: true`, discovery fails without displaying or caching the partial list. Manual entry remains available. The gateway excludes known incompatible families and marks remaining IDs `unverified` with null limits.
+
+Each gateway caches a complete successful catalog for five minutes per provider, invalidating it when the base URL or key changes. `?refresh=1` bypasses the cache. A request version prevents an older lookup from overwriting a newer refresh. Failed requests leave any unexpired successful entry intact. Browser responses use `no-store`. Errors and logs omit upstream bodies and pagination URLs.
+
+Search runs locally. Switching tabs, providers or chats aborts the pending fetch and the picker ignores late results. Choosing a result saves the same settings as manual entry. The separate comparison dialog continues to offer discovery only for Ollama.
+
 ## Ollama model discovery
 
 The same-origin `GET /api/ollama/models` route requests `/api/tags` and `/api/ps` concurrently from the configured Ollama base URL after stripping a trailing `/v1`. These read-only requests use the gateway deadline and disconnect signal. They send no cloud credentials, open no history database, and never invoke generation.

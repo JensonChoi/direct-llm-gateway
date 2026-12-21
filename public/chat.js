@@ -88,16 +88,84 @@ const tagOrder = new Intl.Collator("en", { numeric: true, sensitivity: "base" })
 const inventoryStatus = byId("inventory-status");
 let inventoryRequest;
 
-async function refreshModels() {
+const search = byId("model-search");
+let catalog = [];
+let cursor = -1;
+
+function modelOption(item) {
+  if (item.name) {
+    const status = item.loaded === null ? "Status unknown" : item.loaded ? "Loaded" : "Not loaded";
+    const allocation = item.contextLength ? " · " + tokens(item.contextLength) : "";
+    return new Option(item.name + " · " + status + allocation, item.name);
+  }
+  const input = item.inputTokenLimit ? " · " + number.format(item.inputTokenLimit) + " input tokens" : "";
+  const output = item.outputTokenLimit ? " · " + number.format(item.outputTokenLimit) + " output tokens" : "";
+  return new Option(item.id + input + output, item.id);
+}
+
+function filterModels() {
+  cursor = -1;
+  if (!catalog.length) return;
+  const query = search.value.trim().toLowerCase();
+  const matches = catalog.filter(option => option.value.toLowerCase().includes(query));
+  const exact = matches.findIndex(option => option.value.toLowerCase() === query);
+  if (exact > 0) matches.unshift(...matches.splice(exact, 1));
+  installed.replaceChildren(...matches);
+  installed.size = Math.max(2, Math.min(5, matches.length));
+  installed.value = model.value;
+  installed.hidden = !matches.length;
+  inventoryStatus.textContent = matches.length ? "" : "No matching models.";
+}
+
+async function refreshModels(force = false) {
   inventoryRequest?.abort();
+  catalog = [];
   installed.hidden = true;
   installed.replaceChildren();
-  byId("inventory").hidden = provider.value !== "Ollama";
-  if (byId("connection").hidden || provider.value !== "Ollama" || loading) return;
+  if (!force) search.value = "";
+  if (byId("connection").hidden || loading) return;
 
+  const local = provider.value === "Ollama";
+  byId("catalog-label").textContent = local ? "Installed models" : provider.value + " models";
+  byId("compatibility").hidden = provider.value !== "OpenAI";
+  inventoryStatus.textContent = local ? "Checking installed models…" : "Loading models…";
   inventoryRequest = new AbortController();
-  await populateModels(installed, inventoryStatus, model, inventoryRequest.signal);
+  const { signal } = inventoryRequest;
+  const path = "/api/" + provider.value.toLowerCase() + "/models";
+  try {
+    const response = await api(path + (force && !local ? "?refresh=1" : ""), { signal });
+    const { models } = await response.json();
+    if (signal.aborted) return;
+    catalog = models.map(modelOption).sort((a, b) => tagOrder.compare(a.value, b.value));
+    if (!catalog.length) {
+      inventoryStatus.textContent = local ? "No models installed in Ollama." : "No models available.";
+    } else filterModels();
+  } catch (error) {
+    if (!signal.aborted) inventoryStatus.textContent = error.cause === "missing_credentials"
+      ? error.message : "Couldn’t list models. Check the " + provider.value + " connection and refresh.";
+  }
 }
+
+search.oninput = filterModels;
+search.onblur = () => {
+  // Arrow keys preview a result until Enter commits it.
+  if (cursor >= 0) installed.value = model.value;
+  cursor = -1;
+};
+search.onkeydown = event => {
+  if (!installed.length || !["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+  event.preventDefault();
+  if (event.key === "Enter") {
+    if (cursor < 0 && !search.value.trim()) return;
+    installed.selectedIndex = Math.max(0, cursor);
+    installed.onchange();
+    return;
+  }
+  cursor = event.key === "ArrowDown" ? Math.min(cursor + 1, installed.length - 1)
+    : cursor < 0 ? installed.length - 1 : Math.max(0, cursor - 1);
+  installed.selectedIndex = cursor;
+  installed.options[cursor].scrollIntoView({ block: "nearest" });
+};
 
 async function populateModels(installed, inventoryStatus, model, signal) {
   inventoryStatus.textContent = "Checking installed models…";
@@ -107,11 +175,7 @@ async function populateModels(installed, inventoryStatus, model, signal) {
     if (signal.aborted) return;
     inventoryStatus.textContent = models.length ? "" : "No models installed in Ollama.";
     models.sort((a, b) => tagOrder.compare(a.name, b.name));
-    for (const { name, loaded, contextLength } of models) {
-      const status = loaded === null ? "Status unknown" : loaded ? "Loaded" : "Not loaded";
-      const allocation = contextLength ? " · " + tokens(contextLength) : "";
-      installed.add(new Option(name + " · " + status + allocation, name));
-    }
+    for (const item of models) installed.add(modelOption(item));
     installed.size = Math.max(2, Math.min(5, models.length));
     installed.value = model.value;
     installed.hidden = !models.length;
@@ -120,9 +184,9 @@ async function populateModels(installed, inventoryStatus, model, signal) {
   }
 }
 
-byId("refresh-models").onclick = refreshModels;
+byId("refresh-models").onclick = () => refreshModels(true);
 installed.onchange = () => {
-  models.Ollama = model.value = installed.value;
+  models[provider.value] = model.value = installed.value;
   controls();
   saveConnection();
 };
@@ -539,9 +603,8 @@ function controls() {
   byId("delete-chat").hidden = !selected;
   byId("delete-chat").disabled = loading || Boolean(active);
   byId("stop").hidden = !active || active.stopping || active.comparison;
-  installed.disabled = provider.disabled = model.disabled = loading || Boolean(active);
+  search.disabled = installed.disabled = provider.disabled = model.disabled = loading || Boolean(active);
   byId("selection").textContent = label(modelId());
-  byId("hint").hidden = provider.value !== "Ollama";
   byId("thinking-setting").hidden = provider.value !== "Ollama";
 }
 

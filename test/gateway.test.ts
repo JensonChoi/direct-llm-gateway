@@ -390,7 +390,7 @@ test("Chromium cancels pending inventory when switching providers or chats", { t
     res.once("close", cancelled.resolve);
     started.resolve();
   }));
-  const { url } = await fixture(t, () => assert.fail(), { ollamaUrl: base, timeoutMs: 15000 });
+  const { url } = await fixture(t, () => assert.fail(), { ollamaUrl: base, openaiKey: undefined, timeoutMs: 15000 });
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -399,7 +399,7 @@ test("Chromium cancels pending inventory when switching providers or chats", { t
   await started.promise;
   await page.selectOption("#provider", "OpenAI");
   await cancelled.promise;
-  assert.equal(await page.isVisible("#inventory"), false);
+  await page.getByText("OPENAI_API_KEY is unset.").waitFor();
 
   started = Promise.withResolvers<void>();
   cancelled = Promise.withResolvers<void>();
@@ -507,6 +507,7 @@ test("Chromium refreshes Ollama status and saves keyboard and manual choices wit
 test("Chromium saves Ollama thinking choices and sends them with later replies", async t => {
   const efforts: (string | undefined)[] = [];
   const { url, chat } = await fixture(t, async (req, res) => {
+    if (req.url === "/openai/models") return res.end(JSON.stringify({ data: [] }));
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
@@ -1696,4 +1697,235 @@ test("Chromium compares models by keyboard, stops a stream and restores saved ch
   await panel.getByText("Stopped", { exact: true }).waitFor();
   await saved.selectOption({ index: 2 });
   await panel.getByText("from local:1").waitFor();
+});
+
+test("Cloud catalogs isolate keys and return only eligible IDs and advertised limits", async t => {
+  const calls: string[] = [];
+  const { url, logs } = await fixture(t, (req, res) => {
+    assert.equal(req.method, "GET");
+    calls.push(req.url!);
+    if (req.url === "/openai/models") {
+      assert.equal(req.headers.authorization, "Bearer openai-secret");
+      assert.equal(req.headers["x-goog-api-key"], undefined);
+      const ids = ["future-chat", "text-embedding-3-small", "gpt-image-1", "whisper-1", "gpt-4o-transcribe",
+        "omni-moderation-latest", "gpt-realtime", "o3-pro", "gpt-5.4-pro-2026-03-05", "gpt-5-codex",
+        "o4-mini-deep-research", "computer-use-preview", "dall-e-3", "tts-1"];
+      return res.end(JSON.stringify({ data: ids.map(id => ({ id })) }));
+    }
+    assert.equal(req.headers.authorization, undefined);
+    assert.equal(req.headers["x-goog-api-key"], "gemini-secret");
+    const supportedGenerationMethods = ["generateContent"];
+    if (req.url === "/gemini/models") return res.end(JSON.stringify({
+      models: [{ name: "models/gemini-live-1" }, { name: "models/skip", supportedGenerationMethods: ["embedContent"] },
+        { name: "models/first", supportedGenerationMethods, inputTokenLimit: 8192, outputTokenLimit: 512 }],
+      nextPageToken: "private+token&",
+    }));
+    assert.equal(req.url, "/gemini/models?pageToken=private%2Btoken%26");
+    res.end(JSON.stringify({ models: [{ name: "models/second", supportedGenerationMethods }] }));
+  });
+  const gemini = new URL("/api/gemini/models", url);
+  assert.equal((await fetch(gemini, { headers: { Origin: "https://other.test" } })).status, 403);
+  assert.equal((await fetch(gemini, { method: "POST" })).status, 405);
+  assert.deepEqual(await (await fetch(gemini)).json(), { models: [
+    { id: "first", inputTokenLimit: 8192, outputTokenLimit: 512, compatibility: "generateContent" },
+    { id: "second", inputTokenLimit: null, outputTokenLimit: null, compatibility: "generateContent" },
+  ] });
+  assert.deepEqual(await (await fetch(new URL("/api/openai/models", url))).json(), { models: [
+    { id: "future-chat", inputTokenLimit: null, outputTokenLimit: null, compatibility: "unverified" },
+  ] });
+  assert.equal(calls.length, 3);
+  assert.doesNotMatch(logs.join(""), /secret|private|pageToken/);
+});
+
+test("Missing cloud keys prevent discovery before any upstream request", async t => {
+  const { url } = await fixture(t, () => assert.fail(), { openaiKey: undefined, geminiKey: undefined });
+  for (const provider of ["gemini", "openai"]) {
+    const response = await fetch(new URL("/api/" + provider + "/models", url));
+    assert.equal(response.status, 503);
+    assert.match(await response.text(), /missing_credentials/);
+  }
+});
+
+test("A failed Gemini page stays private and the next lookup restarts discovery", async t => {
+  let count = 0;
+  const { url, logs } = await fixture(t, (req, res) => {
+    if (++count === 2) return res.writeHead(500).end("private upstream details");
+    assert.equal(req.url, "/gemini/models");
+    res.end(JSON.stringify(count === 1 ? {
+      models: [{ name: "models/partial", supportedGenerationMethods: ["generateContent"] }],
+      nextPageToken: "private",
+    } : { models: [] }));
+  });
+  const endpoint = new URL("/api/gemini/models", url);
+  const failure = await fetch(endpoint);
+  assert.equal(failure.status, 502);
+  assert.doesNotMatch(await failure.text() + logs.join(""), /partial|private|secret/);
+  assert.deepEqual(await (await fetch(endpoint)).json(), { models: [] });
+  assert.equal(count, 3);
+});
+
+test("OpenAI discovery rejects partial lists and retries without a cached first page", async t => {
+  let calls = 0;
+  const { url } = await fixture(t, (req, res) => {
+    assert.equal(req.url, "/openai/models");
+    const partial = ++calls === 1;
+    res.end(JSON.stringify({ has_more: partial, data: [{ id: partial ? "partial-model" : "complete-model" }] }));
+  });
+  const endpoint = new URL("/api/openai/models", url);
+  const failure = await fetch(endpoint);
+  assert.equal(failure.status, 502);
+  assert.doesNotMatch(await failure.text(), /partial-model/);
+  assert.deepEqual(await (await fetch(endpoint)).json(), { models: [
+    { id: "complete-model", inputTokenLimit: null, outputTokenLimit: null, compatibility: "unverified" },
+  ] });
+  assert.equal(calls, 2);
+});
+
+test("Cloud cache expires after five minutes and a late response cannot undo refresh", { timeout: 5000 }, async t => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  const { url } = await fixture(t, async (_, res) => {
+    const id = String(++calls);
+    if (id === "1") {
+      started.resolve();
+      await release.promise;
+    }
+    res.end(JSON.stringify({ data: [{ id }] }));
+  });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  async function read(query = "") {
+    const response = await fetch(new URL("/api/openai/models" + query, url));
+    const body = await response.json() as { models: { id: string }[] };
+    return body.models[0].id;
+  }
+  const pending = read();
+  await started.promise;
+  assert.equal(await read("?refresh=1"), "2");
+  release.resolve();
+  assert.equal(await pending, "1");
+  now += 299_999;
+  assert.equal(await read(), "2");
+  now++;
+  assert.equal(await read(), "3");
+});
+
+test("Cloud discovery deadline closes the provider connection", { timeout: 3000 }, async t => {
+  const closed = Promise.withResolvers<void>();
+  const { url } = await fixture(t, (_, res) => res.once("close", closed.resolve), { timeoutMs: 100 });
+  assert.equal((await fetch(new URL("/api/openai/models", url))).status, 504);
+  await closed.promise;
+});
+
+test("Chromium cancels cloud discovery on provider, tab and chat changes", { timeout: 15000 }, async t => {
+  let started = Promise.withResolvers<void>();
+  let closed = Promise.withResolvers<void>();
+  const { url } = await fixture(t, (req, res) => {
+    assert.equal(req.url, "/gemini/models");
+    res.once("close", closed.resolve);
+    started.resolve();
+  }, { timeoutMs: 30000 });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  await page.click("#connection-tab");
+  for (const action of ["provider", "tab", "chat"]) {
+    if (action === "chat") await page.click("#connection-tab");
+    else await page.selectOption("#provider", "Gemini");
+    await started.promise;
+    await page.fill("#model", "manual-id");
+    if (action === "provider") await page.selectOption("#provider", "Ollama");
+    else await page.click(action === "tab" ? "#chat-tab" : "#reset");
+    await closed.promise;
+    started = Promise.withResolvers<void>();
+    closed = Promise.withResolvers<void>();
+  }
+});
+
+test("Chromium searches cloud catalogs, saves exact IDs and sends selected and manual models", { timeout: 20000 }, async t => {
+  const sent: string[] = [];
+  let lookups = 0;
+  const { url } = await fixture(t, async (req, res) => {
+    if (req.url === "/gemini/models") return res.end(JSON.stringify({
+      models: ["a-flash", "Flash"].map(id => ({
+        name: "models/" + id, supportedGenerationMethods: ["generateContent"], inputTokenLimit: 8192, outputTokenLimit: 512,
+      })),
+    }));
+    if (req.url === "/openai/models") {
+      if (++lookups === 2) return res.writeHead(503).end("private error");
+      return res.end(JSON.stringify({ data: [{ id: "chat-a" }, { id: "chat-b" }] }));
+    }
+    if (req.url === "/openai/chat/completions") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      sent.push(JSON.parse(Buffer.concat(chunks).toString()).model);
+      return res.end(event({ choices: [{ delta: { content: "Hello" } }] }) + "data: [DONE]\n\n");
+    }
+    sent.push(req.url!);
+    res.end(event(candidate("Hello", "STOP")));
+  });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(new URL("/", url).href);
+  const search = page.getByLabel("Search models");
+  async function send() {
+    await page.click("#chat-tab");
+    await page.click("#send");
+    await page.getByText("Reply complete", { exact: true }).waitFor();
+  }
+  await page.fill("#message", "First");
+  await page.click("#connection-tab");
+  await page.fill("#temperature", "0.4");
+  await page.selectOption("#provider", "Gemini");
+  await search.fill("absent");
+  await page.getByText("No matching models.").waitFor();
+  const original = await page.inputValue("#model");
+  await search.fill("FLASH");
+  assert.equal(await page.locator("#installed option").first().textContent(), "Flash · 8,192 input tokens · 512 output tokens");
+  assert.equal(await page.inputValue("#model"), original);
+  await search.press("Enter");
+  assert.equal(await page.inputValue("#model"), "Flash");
+  assert.deepEqual(sent, []);
+  await send();
+  await page.fill("#message", "Keep draft");
+  await page.click("#connection-tab");
+  await page.selectOption("#provider", "OpenAI");
+  await page.getByText(/compatibility is unverified/).waitFor();
+  await page.locator("#installed").waitFor();
+  await page.fill("#model", "manual-id");
+  await search.press("Enter");
+  assert.equal(await page.inputValue("#model"), "manual-id");
+  await search.fill("  ");
+  await search.press("Enter");
+  assert.equal(await page.inputValue("#model"), "manual-id");
+  await search.press("ArrowDown");
+  await search.press("Enter");
+  assert.equal(await page.inputValue("#model"), "chat-a");
+  await search.fill("CHAT");
+  await search.press("ArrowDown");
+  await search.press("ArrowDown");
+  const saved = page.waitForResponse(response => response.request().method() === "PATCH"
+    && response.request().postDataJSON().model === "openai/chat-b" && response.ok());
+  await search.press("Enter");
+  await saved;
+  assert.equal(await page.inputValue("#message"), "Keep draft");
+  await page.reload();
+  await page.click("#connection-tab");
+  await page.locator("#installed").waitFor();
+  assert.equal(await page.inputValue("#model"), "chat-b");
+  assert.equal(await page.inputValue("#temperature"), "0.4");
+  await page.click("#chat-tab");
+  await page.fill("#message", "Second");
+  await send();
+  await page.fill("#message", "Third");
+  await page.click("#connection-tab");
+  await page.click("#refresh-models");
+  await page.getByText(/Couldn’t list models/).waitFor();
+  assert.equal(await page.inputValue("#model"), "chat-b");
+  await page.fill("#model", "manual-model");
+  await send();
+  assert.deepEqual(sent, ["/gemini/models/Flash:streamGenerateContent?alt=sse", "chat-b", "manual-model"]);
 });

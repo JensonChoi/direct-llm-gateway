@@ -48,7 +48,7 @@ textarea { width: 100%; resize: vertical; max-height: 25vh; padding: 5px; border
 #sidebar button { width: 100%; text-align: left; }
 #chats { display: grid; gap: 5px; margin-top: 14px; }
 #chats button { overflow-wrap: anywhere; }
-#connection { max-width: 460px; width: 100%; }
+#connection { max-width: 540px; width: 100%; }
 #connection p { margin-top: 8px; font-size: 13px; }
 .installed { margin-top: 6px; padding: 4px; font-size: 14px; }
 .installed option { padding: 5px; border-radius: 5px; }
