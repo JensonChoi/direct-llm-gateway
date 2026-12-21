@@ -39,11 +39,11 @@ See the [saved chat API](docs/architecture.md#retry-and-branch-requests) for the
 
 ### Compare model replies
 
-Choose **Try another model** on a reply with **View context sent**, including a reply under **Previous attempts**. Pick a provider and enter a model ID or select an installed Ollama model. **Compare** sends the exact recorded messages to that provider, including any historical summary. Check the context before sending local chat content to a cloud provider.
+Once a reply ends, choose **Try another model** if **View context sent** is available. This also works for failed, stopped and interrupted replies under **Previous attempts** or in the main chat. Only the recorded input is needed, so a partial answer stays out of the replay. Pick a provider and enter a model ID or select an installed Ollama model. **Compare** sends the exact recorded messages to that provider, including any historical summary. Check the context before sending local chat content to a cloud provider.
 
-The new answer streams beside the original, or below it on a narrow screen. **Stop** saves the partial answer. The newest comparison appears first. Use **Saved comparisons** to revisit others. If the recorded input is too large, the panel shows its estimated size and the target’s input budget. Choose **Try another model** again to select a larger window. Replay never shortens or summarizes your messages.
+The new answer streams beside the original, or below it on a narrow screen. **Stop** saves the partial answer. The newest comparison appears first. Use **Saved comparisons** to revisit others. If the recorded input is too large, the panel shows its estimated size and the target’s input budget. Choose **Try another model** again to select a larger window. The gateway rejects oversized input before generation because shortening or summarizing it would give the second model a different prompt.
 
-Comparisons inherit the current Temperature and applicable Ollama Thinking setting. They leave the composer draft and chat settings alone. Follow-ups and summaries use the original conversation. A branch gets independent copies of comparisons for the replies it retains. See the [comparison API](docs/architecture.md#comparison-requests).
+Comparisons use the chat’s latest saved Temperature and, for Ollama, Thinking. These can differ from the original settings if you changed them on a later turn. They leave the composer draft and chat settings alone. Follow-ups and summaries use the original conversation. A branch gets independent copies of comparisons for the replies it retains. See the [comparison API](docs/architecture.md#comparison-requests).
 
 ### Context limits for saved chats
 

@@ -1290,6 +1290,7 @@ test("Chromium retries a stopped reply in place and in a branch without dispatch
   await previous.click();
   const attempt = page.locator(".attempt");
   await attempt.getByText("Stopped").waitFor();
+  await attempt.getByRole("button", { name: "Try another model", disabled: false }).waitFor();
   await attempt.getByText("partial", { exact: true }).waitFor();
   await attempt.getByText("View context sent").click();
   await attempt.locator("details p").last().waitFor();
@@ -1441,6 +1442,7 @@ test("Chromium groups repeated retries but keeps identical manual sends and edit
   assert.deepEqual(await prompts.allTextContents(), ["same", "same"]);
   assert.deepEqual(await page.locator("article.assistant > p").allTextContents(), ["reply 3", "reply 4"]);
   assert.deepEqual(await page.locator(".attempt > small").allTextContents(), ["Failed", "Interrupted"]);
+  assert.equal(await page.locator(".attempt").getByRole("button", { name: "Try another model", disabled: false }).count(), 2);
   const attempt = page.locator(".attempt").last();
   await attempt.getByText("Try another model").click();
   await attempt.getByLabel("Comparison model ID").fill("alternate");
@@ -1488,6 +1490,28 @@ test("Stop before acknowledgement announces the saved outcome when the provider 
     assert.equal(await page.textContent("#status"), outcome);
   }
   assert.equal(calls, 3);
+});
+
+test("comparing an older reply replays its input with the latest saved chat settings", async t => {
+  const calls: { messages: Message[]; temperature: number; reasoning_effort?: string }[] = [];
+  const { url } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push(JSON.parse(Buffer.concat(chunks).toString()));
+    res.end(event({ choices: [{ delta: { content: "answer" } }] }) + "data: [DONE]\n\n");
+  });
+  for (const [index, message] of ["original", "later"].entries()) {
+    await (await savedPost(url, "chat/exchanges", {
+      exchangeId: message, message, model: "ollama/base", temperature: index, thinking: index === 0,
+    })).text();
+  }
+  const replay = await savedPost(url, "chat/exchanges/original/comparisons", {
+    comparisonId: "alternate", model: "ollama/other",
+  });
+  assert.match(await replay.text(), /\[DONE\]/);
+  assert.deepEqual(calls[2].messages, [{ role: "user", content: "original" }]);
+  assert.deepEqual(calls.map(call => call.temperature), [0, 1, 1]);
+  assert.deepEqual(calls.map(call => call.reasoning_effort), ["medium", "none", "none"]);
 });
 
 test("comparisons respect loaded budgets, preserve settings and branch independently", async t => {
