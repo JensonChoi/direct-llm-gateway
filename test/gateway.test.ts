@@ -1764,6 +1764,23 @@ test("A failed Gemini page stays private and the next lookup restarts discovery"
   assert.equal(count, 3);
 });
 
+test("OpenAI discovery rejects partial lists and retries without a cached first page", async t => {
+  let calls = 0;
+  const { url } = await fixture(t, (req, res) => {
+    assert.equal(req.url, "/openai/models");
+    const partial = ++calls === 1;
+    res.end(JSON.stringify({ has_more: partial, data: [{ id: partial ? "partial-model" : "complete-model" }] }));
+  });
+  const endpoint = new URL("/api/openai/models", url);
+  const failure = await fetch(endpoint);
+  assert.equal(failure.status, 502);
+  assert.doesNotMatch(await failure.text(), /partial-model/);
+  assert.deepEqual(await (await fetch(endpoint)).json(), { models: [
+    { id: "complete-model", inputTokenLimit: null, outputTokenLimit: null, compatibility: "unverified" },
+  ] });
+  assert.equal(calls, 2);
+});
+
 test("Cloud cache expires after five minutes and a late response cannot undo refresh", { timeout: 5000 }, async t => {
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -1878,6 +1895,15 @@ test("Chromium searches cloud catalogs, saves exact IDs and sends selected and m
   await page.selectOption("#provider", "OpenAI");
   await page.getByText(/compatibility is unverified/).waitFor();
   await page.locator("#installed").waitFor();
+  await page.fill("#model", "manual-id");
+  await search.press("Enter");
+  assert.equal(await page.inputValue("#model"), "manual-id");
+  await search.fill("  ");
+  await search.press("Enter");
+  assert.equal(await page.inputValue("#model"), "manual-id");
+  await search.press("ArrowDown");
+  await search.press("Enter");
+  assert.equal(await page.inputValue("#model"), "chat-a");
   await search.fill("CHAT");
   await search.press("ArrowDown");
   await search.press("ArrowDown");

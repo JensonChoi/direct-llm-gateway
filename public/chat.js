@@ -156,6 +156,7 @@ search.onkeydown = event => {
   if (!installed.length || !["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
   event.preventDefault();
   if (event.key === "Enter") {
+    if (cursor < 0 && !search.value.trim()) return;
     installed.selectedIndex = Math.max(0, cursor);
     installed.onchange();
     return;
