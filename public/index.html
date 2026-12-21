@@ -29,9 +29,11 @@
         <select id="provider"><option>Ollama</option><option>OpenAI</option><option>Gemini</option></select>
         <div id="inventory">
           <div class="actions">
-            <label for="installed">Installed models</label>
+            <label id="catalog-label" for="installed">Installed models</label>
             <button type="button" id="refresh-models">Refresh</button>
           </div>
+          <input id="model-search" type="search" aria-label="Search models" placeholder="Search models" autocomplete="off" spellcheck="false" aria-controls="installed">
+          <small id="compatibility" hidden>Chat Completions compatibility is unverified. Some OpenAI models may reject requests.</small>
           <small id="inventory-status" role="status"></small>
           <select id="installed" class="installed" size="4" hidden></select>
         </div>

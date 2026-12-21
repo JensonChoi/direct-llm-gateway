@@ -71,6 +71,90 @@ export async function ollamaModels(config: Config, signal: AbortSignal) {
   };
 }
 
+type CloudProvider = "gemini" | "openai";
+type CloudModel = {
+  id: string;
+  inputTokenLimit: number | null;
+  outputTokenLimit: number | null;
+  compatibility: "generateContent" | "unverified";
+};
+
+function tokenLimit(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+// The Models API has no endpoint capabilities. Keep unfamiliar IDs discoverable.
+function excludedFromChat(id: string) {
+  const base = id.startsWith("ft:") ? id.split(":")[1] : id;
+  return /(^|-)(embedding|image|transcribe|tts|moderation|realtime|codex|deep-research|computer-use)(-|$)/i.test(base)
+    || /^(dall-e|whisper|sora|babbage|davinci|text-|o1-pro|o3-pro|gpt-5(?:\.\d+)?-pro)/i.test(base);
+}
+
+async function fetchCatalog(provider: CloudProvider, base: string, headers: Headers, signal: AbortSignal) {
+  const models: CloudModel[] = [];
+  const seen = new Set<string>();
+  const url = new URL(base + "/models");
+  while (true) {
+    const response = await fetch(url, { headers, signal, redirect: "error" });
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      badUpstream();
+    }
+    const page = record(await response.json());
+    if (provider === "openai") {
+      if (!Array.isArray(page.data) || page.has_more) badUpstream();
+      for (const item of page.data) {
+        const { id } = record(item);
+        if (typeof id !== "string" || !id || /[\s/?#]/.test(id)) badUpstream();
+        if (!excludedFromChat(id)) models.push({
+          id, inputTokenLimit: null, outputTokenLimit: null, compatibility: "unverified",
+        });
+      }
+      return models;
+    }
+    if (!Array.isArray(page.models)) badUpstream();
+    for (const item of page.models) {
+      const { name, supportedGenerationMethods: methods, inputTokenLimit, outputTokenLimit } = record(item);
+      if (typeof name !== "string" || !/^models\/[^\s/?#]+$/.test(name)) badUpstream();
+      if (methods === undefined) continue;
+      if (!Array.isArray(methods) || methods.some(method => typeof method !== "string")) badUpstream();
+      if (methods.includes("generateContent")) models.push({
+        id: name.slice(7), inputTokenLimit: tokenLimit(inputTokenLimit),
+        outputTokenLimit: tokenLimit(outputTokenLimit), compatibility: "generateContent",
+      });
+    }
+    const token = page.nextPageToken;
+    if (token === undefined || token === "") return models;
+    if (typeof token !== "string" || seen.has(token)) badUpstream();
+    seen.add(token);
+    url.searchParams.set("pageToken", token);
+  }
+}
+
+export function createCatalogs(config: Config) {
+  type Entry = { base: string; key: string | undefined; models?: CloudModel[]; expires: number; version: number };
+  const cache = new Map<CloudProvider, Entry>();
+  return async (provider: CloudProvider, refresh: boolean, signal: AbortSignal) => {
+    const headers = providerHeaders({ provider }, config);
+    const base = provider === "gemini" ? config.geminiUrl : config.openaiUrl;
+    const key = provider === "gemini" ? config.geminiKey : config.openaiKey;
+    let entry = cache.get(provider);
+    if (!entry || entry.base !== base || entry.key !== key) {
+      entry = { base, key, expires: 0, version: 0 };
+      cache.set(provider, entry);
+    }
+    if (!refresh && entry.models && Date.now() < entry.expires) return { models: entry.models };
+    const version = ++entry.version;
+    const models = await fetchCatalog(provider, base, headers, signal);
+    signal.throwIfAborted();
+    if (entry.version === version) {
+      entry.models = models;
+      entry.expires = Date.now() + 300_000;
+    }
+    return { models };
+  };
+}
+
 export async function contextWindow(chat: ChatRequest, config: Config, signal: AbortSignal): Promise<ContextWindow> {
   const cap = config.contextLimits?.[chat.provider + "/" + chat.id];
   const defaultWindow = chat.provider === "ollama" ? 4096 : 16384;
@@ -100,7 +184,7 @@ export function geminiBody(messages: Message[]) {
   return { contents, ...(instructions.length > 0 && { systemInstruction: { parts: instructions } }) };
 }
 
-export function providerHeaders(chat: ChatRequest, config: Config) {
+export function providerHeaders(chat: Pick<ChatRequest, "provider">, config: Config) {
   const headers = new Headers({ "Content-Type": "application/json" });
   const missingKey = (name: string) => new GatewayError(503, "missing_credentials", name + " is unset.");
   if (chat.provider === "gemini") {
