@@ -43,7 +43,7 @@ function totals(rows: Row[]) {
 export async function evaluate(config: Config, model: string, window = 2048) {
   const route = parseModel(model);
   const sampling = { temperature: 0, ...(route.provider === "ollama" && { thinking: false }) };
-  const chat: ChatRequest = { ...route, messages: [], sampling, stream: false };
+  const chat: ChatRequest = { ...route, messages: [], sampling: {}, stream: false };
   providerHeaders(chat, config);
   const deadline = () => AbortSignal.timeout(config.timeoutMs);
   const resolved = await contextWindow(chat, config, deadline());
@@ -51,17 +51,21 @@ export async function evaluate(config: Config, model: string, window = 2048) {
     throw new Error("Use a compaction window between 2048 and the model window (" + resolved.effectiveWindow + ").");
   }
   const rows: Row[] = [];
+  const failures: { scenario: string; failedCompaction: number; error: string }[] = [];
   async function ask(probe: Probe, context: Message[]): Promise<Result> {
     const messages: Message[] = [...context, { role: "user", content: probe.question }];
     const input = estimate(messages);
     if (input + outputLimit > resolved.effectiveWindow) {
       return { input, status: "unavailable", error: "Input plus reply allowance exceeds the model window" };
     }
-    const request = { ...chat, messages };
+    const request = { ...chat, messages, sampling };
     try {
       const response = await callProvider(request, config, deadline(), undefined, outputLimit);
       const choice = completion(request, await response.json());
       const answer = choice.message.content;
+      if (choice.finish_reason === "length") {
+        return { input, answer, status: "missed", error: "Reached the " + outputLimit + "-token reply limit" };
+      }
       if (choice.finish_reason !== "stop" || !answer.trim()) {
         return { input, answer, status: "provider error", error: "Incomplete response (" + choice.finish_reason + ")" };
       }
@@ -83,8 +87,15 @@ export async function evaluate(config: Config, model: string, window = 2048) {
         const id = "turn-" + i;
         history.begin("evaluation", id, { ...chat, messages: [user] });
         const signal = deadline();
-        await history.prepare("evaluation", id, user, { effectiveWindow: window, source: "per-model" }, signal,
-          () => {}, (messages, limit) => summarize(chat, config, signal, messages, limit));
+        let summarizing = false;
+        try {
+          await history.prepare("evaluation", id, user, { effectiveWindow: window, source: "per-model" }, signal,
+            () => { summarizing = true; }, (messages, limit) => summarize(chat, config, signal, messages, limit));
+        } catch (error) {
+          if (!summarizing) throw error;
+          failures.push({ scenario: scenario.name, failedCompaction: compactions + 1, error: String(error) });
+          break;
+        }
         history.append({ table: "exchanges", id }, reply);
         history.finish({ table: "exchanges", id }, "completed");
         full.push(user, assistant);
@@ -114,7 +125,7 @@ export async function evaluate(config: Config, model: string, window = 2048) {
   const checkpoints = [1, 3].map(compactions => ({
     compactions, ...totals(rows.filter(row => row.compactions === compactions)),
   }));
-  return { model, resolved, window, sampling, outputLimit, checkpoints, rows };
+  return { model, resolved, window, sampling, outputLimit, checkpoints, rows, failures };
 }
 
 type Report = Awaited<ReturnType<typeof evaluate>>;
@@ -124,9 +135,16 @@ function markdown(report: Report) {
   const lines = [
     "# Summary recall for " + model, "",
     "Model window " + resolved.effectiveWindow + " (" + resolved.source + "), compaction window " + window +
-      ", probe output limit " + outputLimit + ", settings `" + JSON.stringify(sampling) + "`.", "",
+      ", probe output limit " + outputLimit + ", probe settings `" + JSON.stringify(sampling) + "`. Summaries use model defaults for temperature and Thinking.", "",
     "Recall counts only probes with two scored answers. Lost facts were correct on the full transcript.", "",
   ];
+  if (report.failures.length) {
+    lines.push("## Partial results", "");
+    for (const failure of report.failures) {
+      lines.push("- " + failure.scenario + " failed at compaction " + failure.failedCompaction + " — " + failure.error);
+    }
+    lines.push("");
+  }
   function describe(result: Result) {
     return [result.status, result.answer, result.error].filter(Boolean).join(" — ").replaceAll("|", "\\|").replace(/\s+/g, " ");
   }
@@ -158,7 +176,7 @@ if (import.meta.main) {
   if (!values.model) throw new Error("Specify --model provider/model-id");
   const report = await evaluate(providerConfig(process.env), values.model, Number(values.window));
   console.log("Summary quality reports saved in " + await writeReport(report));
-  if (report.rows.some(row => [row.baseline, row.compacted].some(result => result.status === "provider error"))) {
+  if (report.failures.length || report.rows.some(row => [row.baseline, row.compacted].some(result => result.status === "provider error"))) {
     process.exitCode = 1;
   }
 }
