@@ -50,8 +50,8 @@ textarea { width: 100%; resize: vertical; max-height: 25vh; padding: 5px; border
 #chats button { overflow-wrap: anywhere; }
 #connection { max-width: 460px; width: 100%; }
 #connection p { margin-top: 8px; font-size: 13px; }
-#installed { margin-top: 6px; padding: 4px; font-size: 14px; }
-#installed option { padding: 5px; border-radius: 5px; }
+.installed { margin-top: 6px; padding: 4px; font-size: 14px; }
+.installed option { padding: 5px; border-radius: 5px; }
 #error { background: #fae6df; padding: 10px; margin-bottom: 8px; }
 #toggle { display: none; }
 @media (max-width: 660px) {
@@ -75,3 +75,18 @@ article details dt { font-weight: 600; }
 article details dd { margin: 0; }
 article .attempt { margin: 10px 0 0; padding: 10px 12px; background: #eef1eb; border-radius: 8px; }
 article .attempt > p { border: 0; padding: 0; }
+article button + button { margin-left: 6px; }
+.answers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.answers > div { padding-top: 12px; }
+.answers p { border: 0; padding: 0; margin: 0; }
+.alternative { background: #e7eee1; border-radius: 10px; padding: 12px; }
+.alternative select { font-size: 13px; padding: 6px; margin-bottom: 8px; }
+.alternative small:not(:empty) { margin-bottom: 8px; }
+.comparison-stop { position: sticky; top: 4px; background: white; margin: 0 0 6px; }
+.picker { margin-top: 10px; }
+.picker label { margin: 0 0 8px; }
+.picker input, .picker select { margin-top: 4px; }
+.picker button[type="submit"] { background: #224d3c; color: white; }
+@media (max-width: 760px) {
+  .answers { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+}

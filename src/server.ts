@@ -2,10 +2,11 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
-import { GatewayError, historyBranch, historyExchange, historyId, invalid, parseModel, parseSampling, parseRequest, record } from "./protocol.ts";
+import { GatewayError, historyBranch, historyComparison, historyExchange, historyId, invalid, parseModel, parseSampling, parseRequest, record } from "./protocol.ts";
 import type { ChatRequest } from "./protocol.ts";
 import { callProvider, completion, contextWindow, ollamaModels, providerHeaders, streamChoices } from "./providers.ts";
 import type { Config } from "./providers.ts";
+import type { Generation } from "./history.ts";
 import { History } from "./history.ts";
 
 const assets = new Map([
@@ -47,7 +48,7 @@ export function createGateway(config: Config, log = console.info) {
       }
       return;
     }
-    const route = /^\/api\/conversations(?:\/([^/]+)(\/branches|\/exchanges(?:\/([^/]+)\/context)?)?)?$/.exec(req.url ?? "");
+    const route = /^\/api\/conversations(?:\/([^/]+)(\/branches|\/exchanges(?:\/([^/]+)\/(context|comparisons))?)?)?$/.exec(req.url ?? "");
     const inventory = req.url === "/api/ollama/models";
     if (!inventory && !route && (req.url !== "/v1/chat/completions" || req.method !== "POST")) {
       json(res, 404, { error: { code: "not_found", message: "Use POST /v1/chat/completions." } });
@@ -56,7 +57,7 @@ export function createGateway(config: Config, log = console.info) {
     requests++;
     const started = performance.now();
     const upstream = new AbortController();
-    let exchange: string | undefined;
+    let generation: Generation | undefined;
     let timer: NodeJS.Timeout | undefined;
     function startTimeout() {
       timer = setTimeout(() => { timedOut = true; upstream.abort(); }, config.timeoutMs);
@@ -89,7 +90,7 @@ export function createGateway(config: Config, log = console.info) {
       }
       if (route) {
         const id = route[1] && historyId(route[1]);
-        if (id && route[3]) {
+        if (id && route[4] === "context") {
           if (req.method !== "GET") throw new GatewayError(405, "method_not_allowed", "Use GET to inspect reply context.");
           return json(res, 200, history.context(id, historyId(route[3])));
         }
@@ -115,23 +116,35 @@ export function createGateway(config: Config, log = console.info) {
         if (route[2] === "/branches") {
           return json(res, 201, history.branch(id, historyBranch(input)));
         }
-        const submission = historyExchange(input);
         conversation = id;
-        chat = history.begin(id, submission.exchangeId, submission.chat, submission.retryOf);
-        exchange = submission.exchangeId;
-        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
-        res.write(": saved\n\n");
+        if (route[4] === "comparisons") {
+          const submission = historyComparison(input);
+          chat = history.beginComparison(id, historyId(route[3]), submission);
+          generation = { table: "comparisons", id: submission.comparisonId };
+        } else {
+          const submission = historyExchange(input);
+          chat = history.begin(id, submission.exchangeId, submission.chat, submission.retryOf);
+          generation = { table: "exchanges", id: submission.exchangeId };
+          res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+          res.write(": saved\n\n");
+        }
       } else {
         chat = parseRequest(await readJson(req));
       }
       provider = chat.provider;
       model = chat.id;
       startTimeout();
-      const headers = providerHeaders(chat, config);
       let outputLimit;
-      if (conversation && exchange) {
+      if (generation?.table === "comparisons") {
         const window = await contextWindow(chat, config, upstream.signal);
-        const prepared = await history.prepare(conversation, exchange, chat.messages[0], window, upstream.signal,
+        outputLimit = history.prepareComparison(generation.id, chat.messages, window);
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+        res.write('data: {"status":"dispatching"}\n\n');
+      }
+      const headers = providerHeaders(chat, config);
+      if (conversation && generation?.table === "exchanges") {
+        const window = await contextWindow(chat, config, upstream.signal);
+        const prepared = await history.prepare(conversation, generation.id, chat.messages[0], window, upstream.signal,
           () => res.write('data: {"status":"summarizing"}\n\n'),
           async (messages, limit) => {
             const request = { ...chat, messages, sampling: { thinking: chat.sampling.thinking }, stream: false };
@@ -150,9 +163,9 @@ export function createGateway(config: Config, log = console.info) {
         let hitReplyLimit = false;
         for await (const choice of streamChoices(chat, response)) {
           if (!res.headersSent) res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
-          if (exchange && choice.delta.content) {
+          if (generation && choice.delta.content) {
             hasVisibleReply ||= Boolean(choice.delta.content.trim());
-            history.append(exchange, choice.delta.content);
+            history.append(generation, choice.delta.content);
           }
           hitReplyLimit ||= choice.finish_reason === "length";
           const event = "data: " + JSON.stringify({ choices: [choice] }) + "\n\n";
@@ -160,13 +173,13 @@ export function createGateway(config: Config, log = console.info) {
         }
         if (!res.headersSent) res.writeHead(200, { "Content-Type": "text/event-stream" });
         upstream.signal.throwIfAborted();
-        if (exchange && chat.provider === "ollama" && hitReplyLimit && !hasVisibleReply) {
+        if (generation && chat.provider === "ollama" && hitReplyLimit && !hasVisibleReply) {
           const suggestion = chat.sampling.thinking === false ? ""
             : " Try setting Thinking to Disabled in Model settings.";
           throw new GatewayError(502, "empty_reply_at_limit",
             "The model reached its reply token limit before returning any visible text." + suggestion);
         }
-        if (exchange) history.finish(exchange, "completed");
+        if (generation) history.finish(generation, "completed");
         res.end("data: [DONE]\n\n");
       } else {
         json(res, 200, { choices: [completion(chat, await response.json())] });
@@ -175,17 +188,17 @@ export function createGateway(config: Config, log = console.info) {
       let error = timedOut ? new GatewayError(504, "timeout", "Provider request timed out.")
         : cause instanceof GatewayError ? cause
         : new GatewayError(502, "upstream_failure", "Provider request or response failed.");
-      if (exchange) {
-        try { history.finish(exchange, disconnected ? "stopped" : "failed"); }
+      if (generation) {
+        try { history.finish(generation, disconnected ? "stopped" : "failed", error); }
         catch (storageError) {
           if (storageError instanceof GatewayError) error = storageError;
         }
       }
       outcome = disconnected ? "client_disconnected" : error.code;
       if (!disconnected && !res.destroyed) {
-        if (res.headersSent && exchange) res.end("data: " + JSON.stringify({ error: { code: error.code, message: error.message } }) + "\n\n");
+        if (res.headersSent && generation) res.end("data: " + JSON.stringify({ error: { code: error.code, message: error.message } }) + "\n\n");
         else if (res.headersSent) res.end();
-        else json(res, error.status, { error: { code: error.code, message: error.message } });
+        else json(res, error.status, { error: { code: error.code, message: error.message, ...error.budget } });
       }
     } finally {
       if (--requests === 0 && closed) history.close();

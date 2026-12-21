@@ -1,4 +1,5 @@
 export class GatewayError extends Error {
+  budget?: { estimatedInput: number; inputBudget: number };
   status: number;
   code: string;
   constructor(status: number, code: string, message: string) {
@@ -95,6 +96,11 @@ export function historyBranch(input: unknown) {
   const { conversationId, exchangeId, mode } = record(input);
   if (mode !== "after" && mode !== "edit" && mode !== "retry") invalid("Expected after, edit or retry branch mode.");
   return { conversationId: historyId(conversationId), exchangeId: historyId(exchangeId), mode } as const;
+}
+
+export function historyComparison(input: unknown) {
+  const { comparisonId, model } = record(input);
+  return { comparisonId: historyId(comparisonId), target: parseModel(model) };
 }
 
 export function historyExchange(input: unknown) {

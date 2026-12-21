@@ -44,7 +44,16 @@ The browser stores the selected conversation ID in local storage. Transcripts an
 | `POST /api/conversations/{id}/exchanges` | Submit `message`, `model`, `exchangeId` and optionally `temperature`, `thinking` and `retryOf`. The first regular send creates the chat. |
 | `POST /api/conversations/{id}/branches` | Create an independent snapshot and return the saved conversation with HTTP 201. |
 | `GET /api/conversations/{id}/exchanges/{exchange}/context` | Return `{ messages, budget }` for this reply in dispatch order. Older records return `budget: null`. Missing or unrecorded contexts return HTTP 404. |
+| `POST /api/conversations/{id}/exchanges/{exchange}/comparisons` | Replay the recorded messages with a fresh `comparisonId` and provider-prefixed `model`. |
 | `DELETE /api/conversations/{id}` | Delete the chat and its exchanges in one transaction. Retain its ID to prevent a stale tab from recreating it. |
+
+### Comparison requests
+
+Send same-origin JSON such as `{"comparisonId":"alt-1","model":"ollama/llama3.2"}`. The reservation transaction checks that the conversation is idle, reads the source through the context inspector and snapshots the current temperature and, for Ollama, Thinking. Inspection follows the dispatch record’s summary version and ordered source IDs, even after later compaction or retries. Missing records return HTTP 404 `context_unavailable`. Reusing an ID returns HTTP 409 `duplicate_comparison`. Active comparisons block other generations, branching and deletion in that chat.
+
+The gateway resolves the target’s current window using the same allocation, cap and fallback rules as a saved send. It counts UTF-8 bytes plus eight per message against half the window rounded down. Overflow returns HTTP 422 with `error.code` set to `comparison_too_large` and numeric `error.estimatedInput` and `error.inputBudget` fields. The failed attempt remains visible. No summarization, truncation or generation occurs. Otherwise the stream starts with the `dispatching` event and uses the remaining window as the output limit. The usual provider translation, credentials, deadline, SSE deltas, errors and completion marker apply.
+
+Each exchange in a conversation read includes a `comparisons` array in creation order. Entries contain `id`, `model`, `sampling`, `assistant`, `status`, nullable `error` (code and message) and nullable `budget` (window, source, optional loaded allocation, estimated input, input budget and reply allowance). SQLite stores deltas before delivery. Stop aborts the upstream stream and the browser checks the saved outcome. On restart active rows become interrupted. Only exchanges participate in context assembly, compaction and retry selection. Branches copy comparisons with fresh IDs and remapped exchange references. Deleting an exchange cascades to its comparisons.
 
 ### Retry and branch requests
 

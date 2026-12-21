@@ -33,7 +33,7 @@
             <button type="button" id="refresh-models">Refresh</button>
           </div>
           <small id="inventory-status" role="status"></small>
-          <select id="installed" size="4" hidden></select>
+          <select id="installed" class="installed" size="4" hidden></select>
         </div>
         <label for="model">Model ID</label>
         <input id="model" value="gemma4:12b" autocomplete="off" spellcheck="false" aria-describedby="hint">
@@ -70,5 +70,25 @@
       </section>
     </section>
   </main>
+  <template id="comparison">
+    <section class="alternative" aria-label="Comparison" hidden>
+      <h2></h2>
+      <select aria-label="Saved comparisons" hidden></select>
+      <button type="button" class="comparison-stop" hidden>Stop</button>
+      <small role="status"></small>
+      <p></p>
+    </section>
+    <form class="picker" hidden>
+      <label>Comparison provider<select name="provider"><option>Ollama</option><option>OpenAI</option><option>Gemini</option></select></label>
+      <label>Comparison model ID<input name="model" required pattern=".*\S.*" autocomplete="off" spellcheck="false"></label>
+      <div>
+        <small role="status"></small>
+        <select class="installed" aria-label="Installed comparison models" size="4" hidden></select>
+      </div>
+      <small>Compare sends the recorded context to the selected provider. The answer stays out of future messages.</small>
+      <button type="submit">Compare</button>
+      <button type="button">Cancel</button>
+    </form>
+  </template>
 </body>
 </html>

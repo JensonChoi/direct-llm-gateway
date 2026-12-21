@@ -3,8 +3,18 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { GatewayError, parseModel, parseSampling } from "./protocol.ts";
-import type { ChatRequest, historyBranch, Message, Sampling } from "./protocol.ts";
+import type { ChatRequest, historyBranch, historyComparison, Message, Sampling } from "./protocol.ts";
 import type { ContextWindow } from "./providers.ts";
+
+export type Generation = { table: "exchanges" | "comparisons"; id: string };
+
+function ensureIdle(db: DatabaseSync, id: string) {
+  if (db.prepare(`SELECT 1 FROM exchanges WHERE conversation = ? AND status = 'active'
+    UNION ALL SELECT 1 FROM comparisons c JOIN exchanges e ON e.id = c.exchange
+    WHERE e.conversation = ? AND c.status = 'active'`).get(id, id)) {
+    throw new GatewayError(409, "conversation_busy", "A reply is already in progress in this chat.");
+  }
+}
 
 const retryable = (status: unknown) => status === "failed" || status === "interrupted" || status === "stopped";
 
@@ -120,6 +130,13 @@ export class History {
               exchange TEXT PRIMARY KEY REFERENCES exchanges(id) ON DELETE CASCADE,
               version INTEGER REFERENCES summaries(version), sources TEXT NOT NULL, budget TEXT
             );
+            CREATE TABLE IF NOT EXISTS comparisons (
+              seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, exchange TEXT NOT NULL REFERENCES exchanges(id) ON DELETE CASCADE,
+              model TEXT NOT NULL, sampling TEXT NOT NULL, assistant TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'active', error TEXT, budget TEXT
+            );
+            CREATE INDEX IF NOT EXISTS alternatives ON comparisons(exchange, seq);
+            UPDATE comparisons SET status = 'interrupted' WHERE status = 'active';
             CREATE INDEX IF NOT EXISTS transcript ON exchanges(conversation, seq);
             CREATE UNIQUE INDEX IF NOT EXISTS active_exchange ON exchanges(conversation) WHERE status = 'active';
             CREATE TRIGGER IF NOT EXISTS reply_activity AFTER UPDATE OF assistant ON exchanges
@@ -159,10 +176,18 @@ export class History {
     return this.access(db => {
       const chat = db.prepare("SELECT id, title, model, sampling FROM conversations WHERE id = ?").get(id);
       if (!chat) throw missing();
+      const comparisons = db.prepare(`SELECT id, model, sampling, assistant, status, error, budget
+        FROM comparisons WHERE exchange = ? ORDER BY seq`);
       const exchanges = db.prepare(`SELECT id, model, user, assistant, status, retry_of AS retryOf,
         EXISTS(SELECT 1 FROM contexts WHERE exchange = exchanges.id) AS hasContext
         FROM exchanges WHERE conversation = ? ORDER BY seq`).all(id)
-        .map(({ retryOf, ...row }) => ({ ...row, ...(retryOf && { retryOf }), hasContext: Boolean(row.hasContext) }));
+        .map(({ retryOf, ...row }) => ({
+          ...row, ...(retryOf && { retryOf }), hasContext: Boolean(row.hasContext),
+          comparisons: comparisons.all(row.id).map(item => ({
+            ...item, sampling: JSON.parse(String(item.sampling)),
+            error: JSON.parse(String(item.error)), budget: JSON.parse(String(item.budget)),
+          })),
+        }));
       return { ...chat, sampling: parseSampling(JSON.parse(String(chat.sampling))), exchanges };
     });
   }
@@ -171,9 +196,7 @@ export class History {
     this.access(db => {
       db.exec("BEGIN IMMEDIATE");
       try {
-        if (db.prepare("SELECT 1 FROM exchanges WHERE conversation = ? AND status = 'active'").get(id)) {
-          throw new GatewayError(409, "conversation_busy", "Stop the current reply before deleting this chat.");
-        }
+        ensureIdle(db, id);
         db.prepare("DELETE FROM exchanges WHERE conversation = ?").run(id);
         if (!db.prepare("DELETE FROM conversations WHERE id = ?").run(id).changes) throw missing();
         // A stale browser tab can still submit this ID through the create-on-send route.
@@ -198,9 +221,7 @@ export class History {
       try {
         const point = db.prepare("SELECT seq, status FROM exchanges WHERE conversation = ? AND id = ?").get(source, exchangeId);
         if (!point) throw new GatewayError(404, "not_found", "Branch point was not found.");
-        if (db.prepare("SELECT 1 FROM exchanges WHERE conversation = ? AND status = 'active'").get(source)) {
-          throw new GatewayError(409, "conversation_busy", "Stop the current reply before branching.");
-        }
+        ensureIdle(db, source);
         if ((mode === "after" && point.status !== "completed") || (mode === "retry" && !retryable(point.status))) {
           throw new GatewayError(409, "invalid_branch", "The selected reply does not support this action.");
         }
@@ -247,6 +268,14 @@ export class History {
           const version = row.version === null ? null : remap(versions, Number(row.version));
           dispatch.run(remap(ids, String(row.exchange)), version, JSON.stringify(sources.map(key => remap(ids, key))), row.budget);
         }
+        const comparisons = db.prepare(`SELECT c.* FROM comparisons c JOIN exchanges e ON e.id = c.exchange
+          WHERE e.conversation = ? AND e.seq <= ? ORDER BY c.seq`).all(source, end);
+        const copy = db.prepare(`INSERT INTO comparisons (id, exchange, model, sampling, assistant, status, error, budget)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+        for (const row of comparisons) {
+          copy.run(crypto.randomUUID(), remap(ids, String(row.exchange)), row.model, row.sampling,
+            row.assistant, row.status, row.error, row.budget);
+        }
         const chat = this.read(id);
         db.exec("COMMIT");
         return chat;
@@ -265,9 +294,7 @@ export class History {
         if (db.prepare("SELECT 1 FROM exchanges WHERE id = ?").get(exchange)) {
           throw new GatewayError(409, "duplicate_exchange", "This exchange was already submitted. Reopen the chat to see its status.");
         }
-        if (db.prepare("SELECT 1 FROM exchanges WHERE conversation = ? AND status = 'active'").get(id)) {
-          throw new GatewayError(409, "conversation_busy", "A reply is already in progress in this chat.");
-        }
+        ensureIdle(db, id);
         const user = chat.messages[0];
         if (retryOf) {
           const latest = db.prepare(`SELECT e.id, e.status, e.user, c.model, c.sampling FROM exchanges e
@@ -367,13 +394,55 @@ export class History {
     });
   }
 
-  append(exchange: string, content: string) {
-    this.access(db => db.prepare("UPDATE exchanges SET assistant = assistant || ? WHERE id = ?").run(content, exchange));
+  beginComparison(id: string, exchange: string, { comparisonId, target }: ReturnType<typeof historyComparison>): ChatRequest {
+    return this.access(db => {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        if (db.prepare("SELECT 1 FROM comparisons WHERE id = ?").get(comparisonId)) {
+          throw new GatewayError(409, "duplicate_comparison", "This comparison was already submitted.");
+        }
+        ensureIdle(db, id);
+        const { messages } = this.context(id, exchange);
+        const chat = db.prepare("SELECT sampling FROM conversations WHERE id = ?").get(id)!;
+        const sampling = parseSampling(JSON.parse(String(chat.sampling)));
+        if (target.provider !== "ollama") delete sampling.thinking;
+        db.prepare("INSERT INTO comparisons (id, exchange, model, sampling) VALUES (?, ?, ?, ?)")
+          .run(comparisonId, exchange, target.provider + "/" + target.id, JSON.stringify(sampling));
+        db.exec("COMMIT");
+        return { ...target, messages, sampling, stream: true };
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    });
   }
 
-  finish(exchange: string, status: "completed" | "stopped" | "failed") {
-    this.access(db => db.prepare(`UPDATE exchanges SET status =
-      CASE WHEN ? = 'failed' AND assistant <> '' THEN 'interrupted' ELSE ? END
-      WHERE id = ?`).run(status, status, exchange));
+  prepareComparison(id: string, messages: Message[], window: ContextWindow) {
+    const inputBudget = Math.floor(window.effectiveWindow / 2);
+    const estimatedInput = messages.reduce((total, message) => total + cost(message.content), 0);
+    const replyAllowance = window.effectiveWindow - inputBudget;
+    const budget = { ...window, estimatedInput, inputBudget, replyAllowance };
+    this.access(db => db.prepare("UPDATE comparisons SET budget = ? WHERE id = ?").run(JSON.stringify(budget), id));
+    if (estimatedInput > inputBudget) {
+      const error = new GatewayError(422, "comparison_too_large",
+        `Estimated input is ${estimatedInput} tokens. This model allows ${inputBudget} input tokens. Choose a larger model.`);
+      error.budget = { estimatedInput, inputBudget };
+      throw error;
+    }
+    return replyAllowance;
+  }
+
+  append({ table, id }: Generation, content: string) {
+    this.access(db => db.prepare(`UPDATE ${table} SET assistant = assistant || ? WHERE id = ?`).run(content, id));
+  }
+
+  finish({ table, id }: Generation, status: "completed" | "stopped" | "failed", error?: GatewayError) {
+    const failure = error && status === "failed" ? JSON.stringify({ code: error.code, message: error.message }) : null;
+    this.access(db => {
+      const extra = table === "comparisons" ? ", error = ?" : "";
+      db.prepare(`UPDATE ${table} SET status =
+        CASE WHEN ? = 'failed' AND assistant <> '' THEN 'interrupted' ELSE ? END${extra}
+        WHERE id = ?`).run(status, status, ...(extra ? [failure] : []), id);
+    });
   }
 }
