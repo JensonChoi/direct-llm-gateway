@@ -30,7 +30,7 @@ type Exchange = { id: string; seq: number; user: string; assistant: string };
 type Summary = { version: number; boundary: number; content: string };
 
 const summaryPrefix = "Historical conversation summary:\n";
-const cost = (content: string) => Buffer.byteLength(content) + 8;
+export const cost = (content: string) => Buffer.byteLength(content) + 8;
 const noRoom = () => new GatewayError(422, "context_limit", "There is too little room to summarize this chat. Shorten the message or choose a larger context window.");
 
 function messagesFor(summary: string | undefined, exchanges: Exchange[], user: Message) {
