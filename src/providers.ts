@@ -1,4 +1,4 @@
-import { GatewayError, badUpstream, events, invalid, record } from "./protocol.ts";
+import { contextConfig, GatewayError, badUpstream, events, invalid, record } from "./protocol.ts";
 import type { ChatRequest, Message } from "./protocol.ts";
 
 export type Config = {
@@ -6,6 +6,18 @@ export type Config = {
   contextLimits?: Record<string, number>;
   historyPath?: string; openaiKey?: string; geminiKey?: string; timeoutMs: number;
 };
+
+export function providerConfig(env: NodeJS.ProcessEnv): Config {
+  return {
+    ...contextConfig(env),
+    openaiUrl: "https://api.openai.com/v1",
+    geminiUrl: "https://generativelanguage.googleapis.com/v1beta",
+    ollamaUrl: (env.OLLAMA_BASE_URL || "http://localhost:11434/v1").replace(/\/+$/, ""),
+    openaiKey: env.OPENAI_API_KEY,
+    geminiKey: env.GEMINI_API_KEY,
+    timeoutMs: 120_000,
+  };
+}
 
 export type ContextWindow = {
   effectiveWindow: number; source: "loaded" | "per-model" | "default"; loadedAllocation?: number;
@@ -160,6 +172,15 @@ export function completion(chat: ChatRequest, payload: unknown) {
   const content = record(choice.message).content;
   if (typeof content !== "string" || typeof choice.finish_reason !== "string") badUpstream();
   return { message: { role: "assistant", content }, finish_reason: choice.finish_reason };
+}
+
+export async function summarize(chat: ChatRequest, config: Config, signal: AbortSignal,
+  messages: Message[], limit: number, headers = providerHeaders(chat, config)) {
+  const request = { ...chat, messages, sampling: { thinking: chat.sampling.thinking }, stream: false };
+  const result = await callProvider(request, config, signal, headers, limit);
+  const choice = completion(request, await result.json());
+  if (choice.finish_reason !== "stop") throw new GatewayError(502, "invalid_summary", "The model did not finish the summary. Retry or choose a larger model.");
+  return choice.message.content;
 }
 
 export async function* streamChoices(chat: ChatRequest, response: Response) {

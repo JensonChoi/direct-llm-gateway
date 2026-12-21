@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { GatewayError, historyBranch, historyComparison, historyExchange, historyId, invalid, parseModel, parseSampling, parseRequest, record } from "./protocol.ts";
 import type { ChatRequest } from "./protocol.ts";
-import { callProvider, completion, contextWindow, ollamaModels, providerHeaders, streamChoices } from "./providers.ts";
+import { callProvider, completion, contextWindow, ollamaModels, providerHeaders, streamChoices, summarize } from "./providers.ts";
 import type { Config } from "./providers.ts";
 import type { Generation } from "./history.ts";
 import { History } from "./history.ts";
@@ -146,13 +146,7 @@ export function createGateway(config: Config, log = console.info) {
         const window = await contextWindow(chat, config, upstream.signal);
         const prepared = await history.prepare(conversation, generation.id, chat.messages[0], window, upstream.signal,
           () => res.write('data: {"status":"summarizing"}\n\n'),
-          async (messages, limit) => {
-            const request = { ...chat, messages, sampling: { thinking: chat.sampling.thinking }, stream: false };
-            const result = await callProvider(request, config, upstream.signal, headers, limit);
-            const choice = completion(request, await result.json());
-            if (choice.finish_reason !== "stop") throw new GatewayError(502, "invalid_summary", "The model did not finish the summary. Retry or choose a larger model.");
-            return choice.message.content;
-          });
+          (messages, limit) => summarize(chat, config, upstream.signal, messages, limit, headers));
         chat.messages = prepared.messages;
         outputLimit = prepared.replyAllowance;
         res.write('data: {"status":"dispatching"}\n\n');

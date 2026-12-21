@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/main.ts",
+    "eval:summary": "node --env-file-if-exists=.env eval/summary.ts",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
   },

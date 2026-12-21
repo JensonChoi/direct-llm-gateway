@@ -55,6 +55,22 @@ For saved Ollama chats, set **Thinking** in **Model settings** to **Model defaul
 
 For Ollama, the gateway queries the running model’s allocated context and applies any smaller per-model cap. For an unloaded model or an unavailable lookup, set its entry to the allocation you configured in Ollama’s settings or with `OLLAMA_CONTEXT_LENGTH` when starting Ollama. Check the loaded allocation with `ollama ps`. The gateway setting controls its request budget and does not allocate Ollama memory. [Ollama context length](https://docs.ollama.com/context-length)
 
+## Evaluate summary quality
+
+Run an opt-in evaluation against an installed Ollama model or a configured cloud route. This command reads `.env`, sends synthetic data to the selected provider and may incur usage charges. It needs no running gateway and uses a separate in-memory SQLite database for each scenario.
+
+```sh
+npm run eval:summary -- --model ollama/qwen3.5:4b
+```
+
+The runner replays the [archive and workshop conversations](eval/fixtures.ts) through the saved-chat history code. Fixed replies and routine editing turns push the facts out of recent history. After **one and three saved compactions**, the runner checks that all fact-bearing turns have left the verbatim suffix. A single compaction may take several summary calls. The number of routine turns needed depends on summary length.
+
+For each question, the same model sees the full transcript and the saved summary plus recent turns in separate requests. Probe answers never enter history. Both requests use temperature zero, a 64-token reply limit and disabled Thinking on Ollama. Summarization uses the gateway’s usual settings, so live results can vary. Use `--window 4096` to increase the compaction window from 2,048. The runner resolves the model window separately at startup using the [saved-chat limits](#context-limits-for-saved-chats). A probe whose estimated input plus 64 exceeds that window is marked unavailable and skipped.
+
+Open `reports/summary-quality/<run-id>/report.md` for paired recall and lost facts or `report.json` for individual questions, answers, input estimates and settings. Each checkpoint scores up to eight pairs. A lost fact had a correct baseline and an incorrect compacted answer. Provider errors and unavailable answers exclude the pair from both recall denominators. Probe provider errors also set a nonzero exit code. A failed summarization stops the run.
+
+Identifiers must match exactly after trimming surrounding whitespace. Other answers ignore case, repeated whitespace and trailing periods, question marks or exclamation marks. An exact normalized match to a superseded decision counts as stale and incorrect. Any other mismatch counts as missed, including paraphrases and answers that give both decisions. Review the raw answers when interpreting scores. `npm test` uses loopback mocks and has no live quality threshold.
+
 ## Try a request
 
 **Ollama, streaming.** Run `ollama list` and substitute an installed model if needed. The default upstream is `http://localhost:11434/v1`. Override it with `OLLAMA_BASE_URL`.
